@@ -64,7 +64,7 @@
 - [x] Audit path instalasi vs izin menulis data runtime (installer non-admin dan default Program Files).
 - [x] Audit dependensi runtime SQLite/TLS, asset dan versi; jangan mengemas DB/config/state pengguna.
 - [x] Kirim dependensi TLS OpenSSL 1.1 (`libssl-1_1-x64.dll`/`libcrypto-1_1-x64.dll`) yang dimuat speed test HTTPS.
-- [ ] Build installer bila compiler tersedia; bedakan build berhasil dari smoke test instalasi yang belum dijalankan.
+- [x] Build installer bila compiler tersedia; bedakan build berhasil dari smoke test instalasi yang belum dijalankan.
 
 ## P2 — Pengujian, kebersihan repository, dan pemeliharaan
 
@@ -181,10 +181,11 @@ nim c --hints:off --verbosity:0 --threads:on -d:release -d:ssl --passL:-mwindows
 - Tahap berikutnya: P1-09 (perbaiki installer).
 
 ### Tahap 7 — P1-09
-- Status: audit selesai + skrip `.iss` dikoreksi. Item "build installer" tetap `[ ]`: compiler Inno Setup (`ISCC.exe`) tidak tersedia di mesin ini, jadi **build installer tidak dijalankan** — dibedakan dari smoke test instalasi yang juga belum dijalankan. Tanpa DB produksi/executable/GUI.
+- Status: audit + skrip `.iss` dikoreksi, dan build installer dijalankan (lihat bagian build di bawah). Smoke test instalasi (menjalankan setup benar-benar) tidak dieksekusi — build berhasil ≠ instalasi tervalidasi. Tanpa DB produksi/executable/GUI.
 - Referensi `gear.png` hilang: `[Files]` di `NetEye.iss` menyertakan `gear.png` yang tidak ada di repo → akan menggagalkan kompilasi installer. Dihapus dari daftar.
 - Audit asset runtime: GUI hanya memuat dari folder exe — `NetEye.ico` (ikon/tray), `setting_normal/hover/disable.png` (ikon gear titlebar), `Lato-Regular/Bold.ttf` (font AddFontResourceExW), plus `NetEye.exe` dan `sqlite3_64.dll`. Asset berikut adalah gambar sumber/tangkapan layar waktu pengembangan yang **tidak pernah dimuat runtime**, kini tidak dikemas: `nettime.png`, `gear.jpg`, `download.png`, `gui_preview.png`, `_s_settings2.png`. Komentar `[Files]` mendokumentasikan alasannya.
 - Audit izin menulis data runtime: app menulis `NetEye.db`, `NetEye_config.json`, `NetEye_state.json`, `NetEye_window.pos` ke `getAppDir()` (folder exe). Dengan `DefaultDirName={pf}` (Program Files, write-admin-only) dan `PrivilegesRequired=none`, instalasi non-admin tidak akan bisa menulis datanya. Diperbaiki: `PrivilegesRequired=admin` + komentar menjelaskan (instalasi ke Program Files perlu elevasi; menjalankan exe dari folder user-writable tetap portable tanpa elevasi). DB/config/state pengguna tetap tidak dikemas.
-- Audit dependensi runtime TLS (diselesaikan pada commit ini): build memakai `-d:ssl`, dan speed test (Cloudflare HTTPS) memuat `libssl-1_1-x64.dll`/`libcrypto-1_1-x64.dll` (OpenSSL 1.1.x) secara dinamis saat runtime. Kedua DLL diunduh (OpenSSL 1.1.1w, PE32+ x64, dari github.com/plainlib/openssl — build kompatibel MinGW; nama file persis yang dimuat wrapper `openssl.nim` Nim utk MinGW-x64/OSSL-1.1), diletakkan di root proyek, dikemas di installer `[Files]`, dan diverifikasi termuat via probe `newContext()` di direktori bersih (gagal hanya pada langkah sertifikat CA, bukan pemuatan).
-- Hasil verifikasi: 8 suite test tetap lulus (73 test), `nim check` exit 0 (0 warning). Perubahan hanya pada `NetEye.iss` (teks skrip) — tidak menyentuh kode Nim, jadi tidak ada regresi build aplikasi. Instalasi/`ISCC` tidak dieksekusi.
+- Audit dependensi runtime TLS (diselesaikan): kedua DLL OpenSSL 1.1.1w diunduh, diverifikasi termuat via probe `newContext()`, dikemas di installer. Detail di commit "Add OpenSSL 1.1 runtime DLLs".
+- Build installer (diselesaikan): `ISCC.exe` (Inno Setup 7) tersedia di `C:\Program Files\Inno Setup 7`. Build pertama berhasil (`installer/NetEye-Setup-1.0.0.exe`, ±4.6 MB) memunculkan 4 warning yang diperbaiki di `NetEye.iss`: `x64` → `x64compatible` (id arsitektur deprecated), `{pf}` → `{commonpf}` (konstanta di-rename), task quicklaunch dihapus (`OnlyBelowVersion: 6.1` tak pernah dieksekusi karena Vista EOL), dan ikon desktop `{userdesktop}` → `{commondesktop}` (instalasi admin seharusnya menulis ikon all-users agar konsisten dengan `PrivilegesRequired=admin`). Build ulang: **berhasil tanpa warning**. NetEye.exe di-build dulu (instance lama yang mengunci exe dihentikan).
+- Hasil verifikasi: 8 suite test tetap lulus (73 test), `nim check` exit 0 (0 warning). Instalasi/smoke test setup tidak dieksekusi.
 - Tahap berikutnya: P2 (P2-10 suite test, P2-11 pisah data runtime, P2-12 `.gitignore`, P2-13 sinkron README, P2-14 evaluasi pemecahan `gui_win32.nim`).
