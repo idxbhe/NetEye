@@ -3,11 +3,10 @@
 # Release builds use --passL:-mwindows (see build.bat) so no console window is
 # created. The Win32 entry point comes from stdlib's windows.nim.
 
-import std/os
-
 import nettime/config
 import nettime/engine
 import nettime/gui_win32
+import nettime/resources
 
 const ERROR_ALREADY_EXISTS = 183'u32
 
@@ -43,12 +42,20 @@ proc main() =
     discard notifyExistingInstance()
     return
 
-  let cfg = loadConfig(configPath())
+  # Move config/DB/state written by older builds (beside the exe) into
+  # %LOCALAPPDATA%\NetEye, then materialise embedded fonts + icon there.
+  migrateLegacyData()
+  extractEmbeddedAssets()
+
+  let cfg = loadConfig(config.configPath())
   if cfg.startMinimized:
     setStartInTray(true)
 
-  var engine = initEngine(cfg, getAppDir() / "NetEye.db",
-                          getAppDir() / "NetEye_state.json")
+  var engine = initEngine(cfg, dbPath(), statePath())
+  # Wire settings-toggle persistence: toggles mutate cfg under cfgLock, then
+  # hand it to this saver, which writes %LOCALAPPDATA%\NetEye\NetEye_config.json.
+  engine.setCfgSaver(proc(c: Config) {.gcsafe.} =
+    saveConfig(config.configPath(), c))
   var e = addr engine
   startSpeedTestThread(e)
   # Register the monitor thread so stopEngine can fully join it before

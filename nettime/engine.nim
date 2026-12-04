@@ -26,6 +26,10 @@ type Engine* = object
   stopFlag*: bool
   lock*: Lock
   cfgLock*: Lock                # guards cfg (GUI mutates on settings toggles)
+  # Persistence for the settings toggles is injected by the host (main wires
+  # it to saveConfig(configPath())). Default is a no-op so the engine never
+  # touches disk on its own - and tests stay hermetic.
+  cfgSaver*: proc(cfg: Config) {.gcsafe.}
   # live values for dashboard
   latencyMs*: float64
   downBps*: float64
@@ -81,6 +85,9 @@ proc initEngine*(cfg: Config, dbPath, statePath: string): Engine =
   result.usageOutToday = u0.outBytes
   initLock(result.lock)
   initLock(result.cfgLock)
+  # Default: no persistence. The host (main) injects the real saver via
+  # setCfgSaver so the engine never touches disk unless wired up.
+  result.cfgSaver = proc(cfg: Config) {.gcsafe.} = discard
 
 proc snapshotCfg*(e: var Engine): Config =
   ## Copy cfg under cfgLock so one thread can read a consistent snapshot while
@@ -88,32 +95,39 @@ proc snapshotCfg*(e: var Engine): Config =
   withLock(e.cfgLock):
     result = e.cfg
 
+## Inject the persistence callback for settings toggles. The host wires this
+## to saveConfig(configPath()); tests leave it at the no-op default so they
+## never touch disk.
+proc setCfgSaver*(e: var Engine, saver: proc(cfg: Config) {.gcsafe.}) =
+  withLock(e.cfgLock):
+    e.cfgSaver = saver
+
 ## Concrete setters for the only cfg fields the GUI mutates at runtime. Each
-## writes under cfgLock and persists, returning the new value. The engine loop
-## reads disjoint cfg fields, so these guards keep every cfg access on one
-## side of the lock without generic closures.
+## writes under cfgLock and persists via the injected cfgSaver, returning the
+## new value. The engine loop reads disjoint cfg fields, so these guards keep
+## every cfg access on one side of the lock without generic closures.
 proc setShowSpeedPill*(e: var Engine, v: bool): bool =
   withLock(e.cfgLock):
     e.cfg.showSpeedPill = v
-    saveConfig(configPath(), e.cfg)
+    e.cfgSaver(e.cfg)
     result = e.cfg.showSpeedPill
 
 proc cycleSpeedPillUnit*(e: var Engine): int =
   withLock(e.cfgLock):
     e.cfg.speedPillUnit = (e.cfg.speedPillUnit + 1) mod 3
-    saveConfig(configPath(), e.cfg)
+    e.cfgSaver(e.cfg)
     result = e.cfg.speedPillUnit
 
 proc cycleDashboardUnit*(e: var Engine): int =
   withLock(e.cfgLock):
     e.cfg.dashboardSpeedUnit = (e.cfg.dashboardSpeedUnit + 1) mod 3
-    saveConfig(configPath(), e.cfg)
+    e.cfgSaver(e.cfg)
     result = e.cfg.dashboardSpeedUnit
 
 proc cycleTestUnit*(e: var Engine): int =
   withLock(e.cfgLock):
     e.cfg.speedTestUnit = (e.cfg.speedTestUnit + 1) mod 3
-    saveConfig(configPath(), e.cfg)
+    e.cfgSaver(e.cfg)
     result = e.cfg.speedTestUnit
 
 proc setStopFlag*(e: var Engine) =

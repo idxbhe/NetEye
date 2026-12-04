@@ -4,6 +4,8 @@ import std/os
 import std/strutils
 import std/sequtils
 
+import resources
+
 type Config* = object
   checkIntervalOnlineS*: int64
   checkIntervalOfflineS*: int64
@@ -74,7 +76,7 @@ proc defaultConfig*(): Config =
   )
 
 proc configPath*(): string =
-  getAppDir() / "NetEye_config.json"
+  dataDir() / "NetEye_config.json"
 
 proc applyJson*(cfg: var Config, node: JsonNode) =
   ## Update field cfg dari node JSON bila key-nya ada. Setiap field dijaga
@@ -208,4 +210,10 @@ proc saveConfig*(path: string, cfg: Config) =
   node["speed_pill_unit"] = %(cfg.speedPillUnit)
   node["dashboard_speed_unit"] = %(cfg.dashboardSpeedUnit)
   node["speed_test_unit"] = %(cfg.speedTestUnit)
+  # configPath() now points into %LOCALAPPDATA%\NetEye, which may not exist yet
+  # (first run). Ensure the parent folder is there before writing.
+  try:
+    createDir(splitFile(path).dir)
+  except CatchableError:
+    discard
   writeFile(path, node.pretty(2))

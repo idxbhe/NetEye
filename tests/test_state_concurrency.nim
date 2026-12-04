@@ -181,6 +181,15 @@ suite "Cross-thread flags and config are guarded":
     check not e.getLowPower()
 
   test "config setters mutate and persist under cfgLock":
+    # Inject a recorder saver: proves the setters push the new cfg through the
+    # persistence callback (which main wires to saveConfig) without touching
+    # disk. The default cfgSaver is a no-op, so nothing is written.
+    var saverCalls = 0
+    var saverLastPill = true
+    e.setCfgSaver(proc(c: Config) {.gcsafe.} =
+      {.cast(gcsafe).}:
+        inc saverCalls
+        saverLastPill = c.showSpeedPill)
     let base = e.snapshotCfg()
     check base.showSpeedPill == true
     let shown = e.setShowSpeedPill(false)
@@ -189,6 +198,9 @@ suite "Cross-thread flags and config are guarded":
     check e.cycleSpeedPillUnit() == (base.speedPillUnit + 1) mod 3
     check e.cycleDashboardUnit() == (base.dashboardSpeedUnit + 1) mod 3
     check e.cycleTestUnit() == (base.speedTestUnit + 1) mod 3
+    # Every setter pushed the mutated cfg through the injected saver.
+    check saverCalls == 4
+    check saverLastPill == false
 
   test "snapshotLive returns the live fields consistently":
     e.current = "online"

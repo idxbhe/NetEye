@@ -15,7 +15,10 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
-DefaultDirName={commonpf}\{#MyAppName}
+; Per-user install (no elevation): all runtime data (config, DB, state,
+; extracted fonts/icons) lives under %LOCALAPPDATA%\NetEye, so nothing is
+; written to the install folder and the app never needs admin to run.
+DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 LicenseFile=
@@ -24,12 +27,7 @@ OutputBaseFilename=NetEye-Setup-{#MyAppVersion}
 SetupIconFile=NetEye.ico
 Compression=lzma
 SolidCompression=yes
-; NetEye writes its runtime data (NetEye.db, NetEye_config.json,
-; NetEye_state.json, NetEye_window.pos) into its own folder. With the default
-; install dir under Program Files that requires admin rights, so this install
-; asks for elevation. (Running the exe from a user-writable folder - e.g. the
-; Desktop - stays portable and needs no elevation.)
-PrivilegesRequired=admin
+PrivilegesRequired=lowest
 Uninstallable=yes
 ChangesEnvironment=no
 ArchitecturesAllowed=x64compatible
@@ -42,13 +40,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; NetEye.exe is the GUI (built by build.bat). Only files the app actually
-; loads at runtime are packaged: its own SQLite DLL + TLS deps live in the
-; exe/DLL, the tray/titlebar/settings icons, and the embedded Lato fonts.
-; The icon doubles as the tray icon and is loaded from the install folder.
-; (nettime.png / gear.jpg / gear.png / download.png / gui_preview.png /
-; _s_settings2.png are dev-time source images and screenshots the app never
-; loads at runtime, so they are not installed.)
+; The install folder holds ONLY binaries. Everything else the app needs is
+; self-contained: the app icon is a Win32 resource inside NetEye.exe, and the
+; Lato fonts + setting-gear icons are embedded in the exe and extracted to
+; %LOCALAPPDATA%\NetEye\assets on first run. NetEye.db / NetEye_config.json /
+; NetEye_state.json / NetEye_window.pos are likewise created under
+; %LOCALAPPDATA%\NetEye at runtime - never shipped, never in this folder.
 Source: "NetEye.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "sqlite3_64.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; OpenSSL 1.1 (64-bit) - loaded at runtime by the HTTPS speed test
@@ -56,21 +53,11 @@ Source: "sqlite3_64.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; the speed test fails on a clean install; monitoring/dashboard still work.
 Source: "libssl-1_1-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "libcrypto-1_1-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "NetEye.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "start_gui.bat"; DestDir: "{app}"; Flags: ignoreversion
-Source: "setting_normal.png"; DestDir: "{app}"; Flags: ignoreversion
-Source: "setting_hover.png"; DestDir: "{app}"; Flags: ignoreversion
-Source: "setting_disable.png"; DestDir: "{app}"; Flags: ignoreversion
-Source: "Lato-Regular.ttf"; DestDir: "{app}"; Flags: ignoreversion
-Source: "Lato-Bold.ttf"; DestDir: "{app}"; Flags: ignoreversion
-
-; NetEye.db / NetEye_config.json / NetEye_state.json / NetEye_window.pos are
-; created at first run inside {app} - never ship a user's DB/config/state.
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch NetEye"; Flags: nowait postinstall skipifsilent

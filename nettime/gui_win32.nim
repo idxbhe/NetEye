@@ -14,6 +14,7 @@ import std/os
 import config
 import engine
 import fmt
+import resources
 import speedtest
 import storage
 import daytime
@@ -1709,17 +1710,20 @@ proc drawNIcon(): pointer =
     return nil
   icon
 
-proc loadIconFromFile(px: int): pointer =
-  ## Load NetEye.ico from the executable's folder. nil if missing/invalid.
-  let path = getAppDir() / "NetEye.ico"
-  if not fileExists(path): return nil
-  let w = toWide(path)
-  loadImageW(nil, cast[ptr uint16](addr w[0]), cuint(IMAGE_ICON),
-             cint(px), cint(px), cuint(LR_LOADFROMFILE))
+proc loadIconFromResource(px: int): pointer =
+  ## Load the app icon straight from the exe's embedded ICON resource
+  ## (NetEye.rc, resource ID 1). nil if unavailable. This avoids shipping or
+  ## extracting NetEye.ico as a loose file - the icon lives inside the binary.
+  let hInst = getModuleHandleW(nil)
+  if hInst == nil: return nil
+  # Resource ID 1 == MAKEINTRESOURCE(1): the pointer value IS the integer id.
+  # fuLoad = 0 (no LR_LOADFROMFILE) => load from the module's own resources.
+  loadImageW(hInst, cast[ptr uint16](1), cuint(IMAGE_ICON),
+             cint(px), cint(px), cuint(0))
 
 proc makeTrayIcon(): pointer =
-  # Prefer the custom .ico shipped beside the exe; fall back to runtime draw.
-  let fromFile = loadIconFromFile(max(16, getSystemMetrics(SM_CXSMICON)))
+  # Prefer the embedded app icon; fall back to runtime draw.
+  let fromFile = loadIconFromResource(max(16, getSystemMetrics(SM_CXSMICON)))
   if fromFile != nil:
     gTrayIconOwned = true
     return fromFile
@@ -1733,7 +1737,7 @@ proc makeTrayIcon(): pointer =
 proc makeWindowIcon(): pointer =
   ## Custom .ico first, then the runtime "N". Never a shared stock icon, so
   ## the caller can always destroy whatever is returned.
-  let fromFile = loadIconFromFile(max(16, getSystemMetrics(SM_CXICON)))
+  let fromFile = loadIconFromResource(max(16, getSystemMetrics(SM_CXICON)))
   if fromFile != nil:
     gWindowIconOwned = true
     return fromFile
@@ -1746,7 +1750,7 @@ proc makeWindowIcon(): pointer =
 
 proc makeTitleIcon(): pointer =
   ## 24x24 version of the app icon for the compact titlebar. Owned by caller.
-  let fromFile = loadIconFromFile(24)
+  let fromFile = loadIconFromResource(24)
   if fromFile != nil:
     gTitleIconOwned = true
     return fromFile
@@ -1834,8 +1838,9 @@ proc showTrayMenu(hwnd: pointer) =
 proc createSpeedPill(inst: pointer)   # forward: defined further below
 
 ## Resolve the directory of the currently running .exe via GetModuleFileNameW.
-## Unlike the undefined getAppDir(), this always reflects the actual module
-## that is loaded, even after the executable is moved to another folder.
+## Used for the autostart registration (so a moved executable is always
+## registered from its current location). Runtime data no longer lives here -
+## it is under %LOCALAPPDATA%\NetEye (see resources.nim).
 proc getExeDir(): string =
   var buf: array[260, uint16]
   let n = getModuleFileNameW(getModuleHandleW(nil), addr buf[0], cuint(len(buf)))
@@ -1851,9 +1856,6 @@ proc getExeDir(): string =
       break
   if lastSep < 0: return ""
   return full[0 ..< lastSep]
-
-## Directory of the running .exe (used for config, DB, icon, window pos, etc.).
-proc getAppDir(): string = getExeDir()
 
 proc autostartName(): seq[uint16] = toWide("NetEye")
 
@@ -2114,9 +2116,6 @@ proc positionSpeedPill() =
                          cuint(SWP_NOSIZE or SWP_NOZORDER or SWP_NOACTIVATE))
     gPillX = x
     gPillY = y
-
-proc windowPosPath(): string =
-  getAppDir() / "NetEye_window.pos"
 
 proc saveWindowPos(hwnd: pointer) =
   ## Remember the last client-placed position (written on every exit path).
@@ -2741,15 +2740,15 @@ proc detectNetworkName(): string =
     if s.len > 0: return s
   ""
 
-## Load setting gear PNG icons from the executable's folder.
+## Load setting gear PNG icons (extracted to assets/icons on first run).
 proc loadSettingIcons() =
   if not gGdiplusOk: return
-  let appDir = getAppDir()
+  let iconDir = iconsDir()
   for (name, target) in [
       ("setting_normal.png", addr gSettingIconNormal),
       ("setting_hover.png", addr gSettingIconHover),
       ("setting_disable.png", addr gSettingIconDisable)]:
-    let path = appDir / name
+    let path = iconDir / name
     if not fileExists(path): continue
     let wpath = toWide(path)
     var img: pointer = nil
@@ -2762,13 +2761,13 @@ proc freeSettingIcons() =
     if img != nil:
       discard gdipDisposeImage(img)
 
-## Load embedded Lato fonts (TTF) from app dir via AddFontResourceExW.
+## Load embedded Lato fonts (extracted to assets/fonts on first run).
 proc loadEmbeddedFonts() =
-  let appDir = getAppDir()
+  let fontDir = fontsDir()
   for (name, target) in [
       ("Lato-Regular.ttf", addr gFontRegularPath),
       ("Lato-Bold.ttf", addr gFontBoldPath)]:
-    let path = appDir / name
+    let path = fontDir / name
     if not fileExists(path): continue
     let wpath = toWide(path)
     target[] = path

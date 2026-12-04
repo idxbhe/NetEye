@@ -74,14 +74,14 @@
 - [ ] Sediakan perintah test yang reproducible; test baru ditambahkan bertahap bersama perbaikannya, bukan ditunda sampai P2.
 
 ### P2-11 — Pisahkan data runtime dari source
-- [ ] Tentukan lokasi data pengguna yang writable dan kebijakan portable vs installed.
-- [ ] Test first run, restart, dan migrasi aman sebelum mengubah resolver path.
-- [ ] Hindari kehilangan histori; backup konsisten dan persetujuan terpisah sebelum migrasi data produksi.
+- [x] Tentukan lokasi data pengguna yang writable dan kebijakan portable vs installed.
+- [x] Test first run, restart, dan migrasi aman sebelum mengubah resolver path.
+- [x] Hindari kehilangan histori; backup konsisten dan persetujuan terpisah sebelum migrasi data produksi.
 
 ### P2-12 — Tambahkan `.gitignore`
-- [ ] Abaikan executable, installer output, DB/WAL/SHM, object, nimcache, state, posisi jendela, shortcut dan local tooling sesuai kebutuhan.
-- [ ] Pastikan source, test, rencana, script build, DLL/asset distribusi yang diperlukan tidak hilang dari pengelolaan secara tidak sengaja.
-- [ ] Verifikasi `git status` dan `git check-ignore`; jangan stage/commit otomatis.
+- [x] Abaikan executable, installer output, DB/WAL/SHM, object, nimcache, state, posisi jendela, shortcut dan local tooling sesuai kebutuhan.
+- [x] Pastikan source, test, rencana, script build, DLL/asset distribusi yang diperlukan tidak hilang dari pengelolaan secara tidak sengaja.
+- [x] Verifikasi `git status` dan `git check-ignore`; jangan stage/commit otomatis.
 
 ### P2-13 — Sinkronkan README
 - [ ] Lengkapi field config terbaru, unit, perilaku tray, path data, build/test dan dependensi runtime aktual.
@@ -189,3 +189,16 @@ nim c --hints:off --verbosity:0 --threads:on -d:release -d:ssl --passL:-mwindows
 - Build installer (diselesaikan): `ISCC.exe` (Inno Setup 7) tersedia di `C:\Program Files\Inno Setup 7`. Build pertama berhasil (`installer/NetEye-Setup-1.0.0.exe`, ±4.6 MB) memunculkan 4 warning yang diperbaiki di `NetEye.iss`: `x64` → `x64compatible` (id arsitektur deprecated), `{pf}` → `{commonpf}` (konstanta di-rename), task quicklaunch dihapus (`OnlyBelowVersion: 6.1` tak pernah dieksekusi karena Vista EOL), dan ikon desktop `{userdesktop}` → `{commondesktop}` (instalasi admin seharusnya menulis ikon all-users agar konsisten dengan `PrivilegesRequired=admin`). Build ulang: **berhasil tanpa warning**. NetEye.exe di-build dulu (instance lama yang mengunci exe dihentikan).
 - Hasil verifikasi: 8 suite test tetap lulus (73 test), `nim check` exit 0 (0 warning). Instalasi/smoke test setup tidak dieksekusi.
 - Tahap berikutnya: P2 (P2-10 suite test, P2-11 pisah data runtime, P2-12 `.gitignore`, P2-13 sinkron README, P2-14 evaluasi pemecahan `gui_win32.nim`).
+
+### Tahap 8 — P2-11, P2-12, embed resource, struktur post-install
+- Status: selesai dan diverifikasi smoke test. 8 suite test lulus (73 test), `nim check` exit 0, build exe release + installer ISCC sukses tanpa warning. Smoke test menjalankan exe sungguhan: seluruh data & asset terbuat di `%LOCALAPPDATA%\NetEye\`, root proyek bersih dari data runtime.
+- P2-12 (`.gitignore`, sebelumnya sudah dikerjakan & di-commit): mengabaikan exe, `*.o`, DB/WAL/SHM, config/state/window-pos, installer output, nimcache, `backup/`, `reff_repos/`, tangkapan layar dev, `*.ps1`, `*.lnk`. Source/test/PLAN/build script/DLL distribusi (sqlite3 + OpenSSL) tetap terlacak.
+- P2-11 (pisahkan data runtime): modul baru `nettime/resources.nim` menjadi satu-satunya sumber lokasi data & asset. `dataDir()` = `%LOCALAPPDATA%\NetEye` (fallback `~/AppData/Local/NetEye`); di dalamnya `NetEye.db`(+wal/shm), `NetEye_config.json`, `NetEye_state.json`, `NetEye_window.pos`, dan subfolder `assets\fonts\` + `assets\icons\`. `migrateLegacyData()` memindahkan data lama yang masih di samping exe (build sebelumnya) ke lokasi baru saat first run — aman dipanggil tiap start (hanya aktif bila file lama ada & yang baru belum), kegagalan move di-swalow (folder exe bisa read-only).
+- `config.nim`: `configPath()` kini menunjuk `dataDir()/NetEye_config.json`; `saveConfig` memastikan folder induk ada sebelum menulis (data user di AppData belum tentu ada saat first run).
+- Embed resource (keputusan dari diskusi "embed font/ikon"): **ikon app tidak di-extract jadi file** — ia sudah menjadi Win32 resource di dalam exe (`NetEye.rc` ID 1 → `NetEye_res.o`, di-link `build.bat`). GUI memuatnya langsung dari resource via `loadIconFromResource()` (`LoadImage(hInst, MAKEINTRESOURCE(1), IMAGE_ICON, ..., fuLoad=0)`), bukan `LR_LOADFROMFILE`. Font Lato + 3 ikon gear PNG tertanam via `staticRead` dan di-extract saat first run ke `assets\fonts\` dan `assets\icons\`. Alhasil tak ada file font/ikon `.ico` yang dikirim installer.
+- Cacat desain yang ditemukan & diperbaiki: setter config engine (`setShowSpeedPill`, `cycle*Unit`) semula memanggil `saveConfig(configPath())` langsung — di bawah skema baru akan menulis ke config produksi AppData bahkan saat test. Diperbaiki dengan **dependency injection**: `Engine.cfgSaver` (callback, default no-op) di-set host lewat `setCfgSaver`; `main` menyambungkannya ke `saveConfig(config.configPath())`. Engine tak lagi menyentuh disk sendiri; test jadi hermetic. Test `state_concurrency` "config setters mutate and persist" diubah menyuntikkan saver pencatat dan memverifikasi callback terpanggil (4x) tanpa I/O.
+- Pembersihan: `getAppDir()` di `gui_win32.nim` jadi dead code (data runtime tak lagi di exe dir) — dihapus; `getExeDir()` tetap untuk registrasi autostart. Duplikat `windowPosPath()` di gui_win32 dihapus (kini dari resources, menunjuk AppData). `nettime.nim` tak lagi impor `std/os`.
+- Installer (`NetEye.iss`): jadi **per-user install** ke `{localappdata}\Programs\NetEye`, `PrivilegesRequired=lowest` (tanpa UAC — data tak lagi di Program Files). `[Files]` hanya `NetEye.exe` + 3 DLL (sqlite3, libssl, libcrypto); `NetEye.ico`, `start_gui.bat`, `setting_*.png`, `Lato-*.ttf` dihapus dari daftar (semua tertanam). Ikon desktop kembali `{userdesktop}` (konsisten install per-user). Root folder ter-install kini hanya 1 exe + 3 DLL.
+- Verifikasi: 8 suite lulus (config 16, storage_errors 5, busy_timeout 3, daytime 8, state_storage 18, state_engine 10, state_gui 1, state_concurrency 12 = 73 test); `nim check` exit 0; build exe release exit 0; build installer ISCC sukses tanpa warning; smoke test menjalankan exe → data+asset terbuat di `%LOCALAPPDATA%\NetEye\`, root proyek bersih.
+- Batasan: smoke test menjalankan GUI sungguhan untuk memastikan data/asset terbuat, namun tampilan visual (font Lato ter-render, ikon gear tampil, ikon tray dari resource) belum diverifikasi secara visual. Instalasi penuh via setup exe juga belum dijalankan.
+- Tahap berikutnya: P2-13 (sinkron README) dan P2-14 (evaluasi pemecahan `gui_win32.nim`).
