@@ -52,6 +52,11 @@ Name: "quicklaunchicon"; Description: "{cm:CreateQuickLaunchIcon}"; GroupDescrip
 ; loads at runtime, so they are not installed.)
 Source: "NetEye.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "sqlite3_64.dll"; DestDir: "{app}"; Flags: ignoreversion
+; OpenSSL 1.1 (64-bit) - loaded at runtime by the HTTPS speed test
+; (libssl-1_1-x64.dll / libcrypto-1_1-x64.dll, OpenSSL 1.1.1w). Without these
+; the speed test fails on a clean install; monitoring/dashboard still work.
+Source: "libssl-1_1-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "libcrypto-1_1-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "NetEye.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "start_gui.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "setting_normal.png"; DestDir: "{app}"; Flags: ignoreversion
