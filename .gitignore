@@ -1,0 +1,41 @@
+# ---- Build artifacts ----------------------------------------------------
+# Compiled GUI (produced by build.bat) and compiled icon resource.
+NetEye.exe
+NetEye_res.o
+*.o
+
+# Nim compiler cache.
+nimcache/
+*.nim.c
+*.nim.h
+
+# ---- User runtime data (created at first run next to the exe) -----------
+# Never version a user's database, config, live state, or window position.
+NetEye.db
+NetEye.db-shm
+NetEye.db-wal
+NetEye.db-journal
+NetEye_config.json
+NetEye_state.json
+NetEye_window.pos
+
+# ---- Installer output ---------------------------------------------------
+installer/
+
+# ---- Local-only folders -------------------------------------------------
+# backup/  : ad-hoc local copies
+# reff_repos/ : third-party reference repos cloned locally (see README)
+backup/
+reff_repos/
+
+# ---- Dev-time screenshots and local tooling ----------------------------
+# Runtime-unused source images / captures / local helper scripts.
+_s_settings2.png
+gui_preview.png
+download.png
+setting.png
+nettime.png
+gear.jpg
+_scan.ps1
+_test_settings2.ps1
+*.lnk
