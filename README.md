@@ -1,243 +1,117 @@
-# NetEye — Monitor Internet Online/Offline + Statistik Kecepatan
+# NetEye
 
-Aplikasi pencatat **waktu internet hidup/mati** dan **statistik kecepatan** dari
-interface WiFi. Ditulis penuh dalam **Nim** (stdlib murni, tanpa dependency
-eksternal), dengan **GUI Win32 native** yang digambar sendiri memakai GDI (plus
-GDI+ untuk lingkaran anti-aliased).
+**A lightweight Windows tray app that tracks when your internet is online or offline, measures your connection speed, and runs on-demand speed tests.**
 
-## Fitur
+NetEye sits quietly in your system tray and keeps a running record of your connection: every online/offline session, how much data you've used, and a full speed test you can run whenever you like. All of it is stored locally on your PC — no account, no cloud, no telemetry.
 
-- **Deteksi online/offline** — cek TCP connect ke beberapa host (handshake saja,
-  praktis **0 byte** terpakai). Multi-host + histeresis 2 siklus agar tidak
-  salah deteksi.
-- **Penghitungan terus-menerus** — sesi online & offline dihitung dan disimpan
-  ke SQLite (`NetEye.db`), termasuk saat program di-stop (sesi terakhir selalu
-  di-flush).
-- **Dashboard GUI modern** — kartu-kartu dengan sudut membulat halus, indikator
-  status **ONLINE/OFFLINE** berwarna dengan titik anti-aliased, **counter sesi**,
-  info perangkat (**adapter** + **nama jaringan/SSID** yang tersambung),
-  **TRAFFIC** dengan badge latency melingkar (hijau/kuning/merah sesuai nilai)
-  dan bar download/upload tipis ujung melengkung, tabel **UPTIME** & **INTERNET
-  USAGE** (Today / Week / Month). Double-buffered agar tidak berkedip. Jendela
-  **borderless** dengan **custom titlebar** owner-drawn: bisa di-drag, tombol
-  minimize/close dengan efek hover. Ikon jendela, taskbar, dan tray memakai
-  `NetEye.ico` (juga tertanam di dalam `.exe` lewat resource windres), dengan
-  fallback ikon "N" yang digambar saat runtime bila file tidak ada. Tombol
-  minimize menyembunyikan jendela ke tray.
-- **System tray** — tombol minimize menyembunyikan jendela (hilang juga dari
-  taskbar) dan **hanya saat itulah ikon tray muncul**. Klik dua kali ikon untuk
-  membuka lagi, atau klik kanan untuk menu *Open dashboard* / *Exit*. Saat
-  jendela terbuka, ikon tray dihapus. Di tray, sampling & penulisan DB
-  diperlambat dan tidak ada repaint — jauh lebih hemat CPU dan daya.
-- **Indikator kecepatan di taskbar** — angka kecepatan download (↓ hijau) &
-  upload (↑ biru) secara **live** dalam **B/s, KB/s atau MB/s** (byte/detik,
-  lebih mudah dibaca daripada kbps/Mbps), **menyatu secara visual dengan
-  taskbar** (sebelah kiri area notifikasi) memakai jendela overlay transparan
-  klik (tidak mengubah struktur jendela Explorer, jadi taskbar tetap responsif).
-  Tetap terlihat walau jendela utama terbuka/diminimalkan ke tray, atau saat
-  flyout ikon tersembunyi (^) / menu taskbar dibuka — tanpa kedip. Ikut terhapus
-  saat aplikasi ditutup.
-- **Satu instance saja** — mutex bernama dipakai oleh `NetEye.exe`, jadi tidak
-  bisa ada dua NetEye aktif bersamaan. Meluncurkan ulang saat sudah jalan akan
-  mengembalikan jendela yang sudah ada (termasuk dari tray) lalu keluar.
-- **Tanpa jendela terminal** — `NetEye.exe` adalah aplikasi GUI-subsystem;
-  tidak ada console hitam saat diluncurkan. Aplikasi ini **hanya GUI**, tanpa
-  mode CLI/console.
-- **Internet usage** — total byte yang **benar-benar tertransfer** (bukan
-  throughput) ditampilkan dalam **B / KB / MB / GB / TB**, terpisah untuk
-  download & upload, pada tiga periode: **Today**, **Week**, dan **Month**.
-  Nilai hari ini dihitung langsung dari counter adapter (minor update tiap
-  sampling), sedangkan hari sebelumnya dibaca dari bucket harian di SQLite.
-- **Statistik waktu** — total hidup/mati: selamanya, 7 hari, hari ini, plus
-  persentase availability.
-- **Kecepatan saat dipakai (pasif)** — membaca counter adapter via
-  `GetIfTable2` (API Windows lewat C, **tanpa proses ekstra, tanpa data**),
-  throughput down/up dihitung per siklus, disimpan rata-rata per jam.
-- **Speed test manual (detail)** — tombol **RUN TEST** di kartu atas dashboard
-  membuka layar penuh **SPEED TEST** dan langsung menjalankan pengukuran ke
-  Cloudflare. Tidak ada tes otomatis/berjadwal: tes hanya berjalan bila **Anda
-  sendiri** yang memulainya (klik **RUN TEST** atau **START TEST**). Hasil
-  lengkap: **ping & jitter**, **download/upload** dalam **Mbps/kbps** *dan*
-  **MB/s/KB/s**, jumlah byte, durasi tiap fase, serta waktu tes. Nilai **ping
-  langsung tampil** segera setelah fase latency selesai. Fase download dibatasi
-  waktu (**maks ~10 detik**) dan diukur dari byte nyata yang masuk. **CANCEL
-  TEST** langsung menghentikan tes di tengah jalan, dan **BACK** saat tes
-  berjalan membatalkan lalu kembali ke dashboard tanpa mengunci UI. Tes berjalan
-  di thread terpisah sehingga **indikator kecepatan di taskbar tetap hidup**
-  selama pengukuran. Ada **progress bar live**, riwayat 3 tes terakhir, dan
-  tombol **BACK**. Bisa disembunyikan lewat pengaturan di layar Settings.
-- **Sangat ringan** — RAM kecil, CPU <1–2% (tidur antar cek), ukuran DB ~
-  puluhan KB/hari (retensi default 180 hari, lalu dipangkas otomatis).
+---
 
-## Cara pakai
+## Highlights
 
-Klik `NetEye.exe` (atau `start_gui.bat`) untuk membuka dashboard. Tidak ada
-argumen command line; seluruh pengaturan tersedia lewat layar **Settings** di UI.
+- **Automatic online/offline tracking** — detects connection changes in seconds using a tiny TCP handshake (practically **0 bytes** of data), with a short confirmation window so brief hiccups don't cause false flips.
+- **Always-on usage meter** — every online and offline session is counted and saved to a local SQLite database, even across restarts.
+- **Live speed in your taskbar** — a small, always-visible download ▼ / upload ▲ readout (in B/s, KB/s, or MB/s) sits next to the system clock, blended into the taskbar so it doesn't get in the way.
+- **One-click speed test** — press **RUN TEST** for a full measurement (ping & jitter, download, upload) with a live progress bar and your three most recent results. Runs only when **you** start it.
+- **Clean, modern dashboard** — rounded cards, a colored status indicator, your adapter and Wi-Fi network name, plus **Today / Week / Month** uptime and data-usage tables.
+- **Minimize to tray** — closing to the tray keeps monitoring running while the icon appears only when it matters; double-click to bring the dashboard back.
+- **Very light on resources** — under 1–2% CPU (it sleeps between checks), a few MB of RAM, and a database that stays tiny (auto-trimmed after 180 days by default).
 
-## Build
+## What you get
 
-Source ada di `nettime.nim` dan modul `nettime/*.nim` (nama internal modul
-dipertahankan). Kompilasi dengan Nim (plus MinGW 64-bit untuk linker):
+| Metric | What it shows |
+| --- | --- |
+| **Status** | ONLINE / OFFLINE, your network adapter, and the Wi-Fi network (SSID) you're connected to |
+| **Traffic** | Live download / upload speed with a latency badge (green / yellow / red) |
+| **Uptime** | How long the internet has been up or down — today, this week, this month, and all-time, with an availability percentage |
+| **Internet usage** | Total data actually transferred (not speed), split by download and upload, for Today / Week / Month, in B, KB, MB, GB, or TB |
+| **Speed test** | Ping, jitter, download, and upload — on demand, with full results and history |
 
-```bat
-build.bat
-```
+## Getting started
 
-`build.bat` menghasilkan satu file:
-- `NetEye.exe` — GUI (subsystem Windows, tanpa console), dipakai `start_gui.bat`
+### Install
 
-Sesuaikan path Nim/MinGW di dalamnya jika berbeda.
+1. Download the latest release from the [Releases](../../releases) page:
+   - **`NetEye-Setup-X.Y.Z.exe`** — the installer (recommended). Installs just for your user account; **no admin rights needed**.
+   - **`NetEye-Portable-X.Y.Z.zip`** — no installation. Unzip anywhere and run `NetEye.exe`.
+2. Run it. NetEye starts minimized in your system tray.
 
-### DLL pendamping
+Both versions bundle everything they need (including the SSL runtime used by the speed test). Your data lives under `%LOCALAPPDATA%\NetEye` and stays there whether you use the installer or the portable build.
 
-`NetEye.exe` memuat tiga DLL dari foldernya sendiri (ikut dipasang oleh
-`NetEye.iss`):
+### Everyday use
 
-- `sqlite3_64.dll` — SQLite (saat ini **3.55.0**, dibangun dari amalgamation
-  resmi dengan `build_sqlite_dll.bat`; THREADSAFE=1 wajib karena app memakai
-  `FULLMUTEX` pada satu koneksi bersama).
-- `libssl-3-x64.dll` / `libcrypto-3-x64.dll` — OpenSSL 3.5.9 (pinned, perbarui
-  berkala; OpenSSL 1.1.1 sudah EOL).
+- **Open the dashboard** — click the tray icon (or the taskbar speed readout).
+- **Hide it** — press the **–** button to minimize to the tray. Monitoring keeps running.
+- **Run a speed test** — click **RUN TEST** on the dashboard, or open the speed-test screen. Press **CANCEL TEST** or **BACK** to stop early.
+- **Change settings** — open **Settings** (gear icon) to adjust units, the network adapter to monitor, and whether the speed indicator and speed-test feature are shown.
+- **Quit** — right-click the tray icon and choose **Exit**.
 
-Untuk memperbarui SQLite: unduh `sqlite-amalgamation-<versi>.zip` dari
-<https://sqlite.org/download.html>, cocokkan ukuran + SHA3-256 yang tertera di
-halaman itu, ekstrak, lalu jalankan:
+## Frequently asked questions
 
-```bat
-build_sqlite_dll.bat C:\path\sqlite-amalgamation-3550000 3.55.0
-```
+**Does the speed test run on its own?**
+No. It only runs when you start it. There is no automatic or scheduled testing.
 
-Setelah itu verifikasi: `PRAGMA integrity_check` masih `ok`, totals di
-`NetEye_state.json` berlanjut (bukan reset), dan setelah keluar tidak ada
-`-wal`/`-shm`. Selama app berjalan, jangan buka koneksi kedua ke `NetEye.db`
-(bug WAL-reset SQLite membutuhkan dua koneksi; versi sekarang sudah dipatch,
-tapi tetap jaga kebiasaan ini). DLL lama disimpan sebagai
-`sqlite3_64-3.31.1.dll.bak` untuk rollback (tidak ikut dipasang).
+**How accurate is the online/offline detection?**
+It checks connectivity to several public hosts using a TCP handshake — enough to confirm a connection without transferring meaningful data. A captive-portal network (one that needs a browser login) may still appear "online" because the handshake succeeds.
 
-## Release
+**Why is my data usage different from my ISP's?**
+NetEye measures bytes that pass through the network adapter you've selected, for all traffic on that adapter (including local traffic to your router). An ISP counts only internet-bound traffic on your account.
 
-Release diterbitkan otomatis lewat GitHub Actions. Cukup **push tag versi**:
+**Where is my data stored?**
+Everything is local, in `%LOCALAPPDATA%\NetEye` — the database (`NetEye.db`) plus your settings. Nothing is uploaded. Deleting that folder resets NetEye completely.
+
+**Does it need to run all the time?**
+Statistics only accumulate while NetEye is running. It's designed to run at startup, but you can start and stop it whenever you like.
+
+**Can I run two copies at once?**
+No. NetEye is single-instance: launching it again simply brings the existing window back to the front.
+
+## System requirements
+
+- Windows 10 or 11 (64-bit)
+- No admin rights required
+
+## License
+
+NetEye is released under the [MIT License](LICENSE).
+
+---
+
+## Building from source (optional)
+
+You only need this if you want to compile NetEye yourself. Daily use doesn't require it.
+
+- **Requirements:** [Nim](https://nim-lang.org) 2.4.x and a 64-bit MinGW toolchain (`gcc` + `windres`).
+- **Build:** run `build.bat` — it produces `NetEye.exe`.
+- **Companion DLLs** (bundled with the releases, built from official upstream sources — see `build_sqlite_dll.bat` and the release workflow):
+  - `sqlite3_64.dll` — SQLite (compiled from the official amalgamation).
+  - `libssl-3-x64.dll` / `libcrypto-3-x64.dll` — OpenSSL 3 (compiled from the official source; 1.1.1 is end-of-life).
+
+## Releasing
+
+Releases are published automatically by GitHub Actions. Push a version tag to trigger a build that compiles NetEye, builds the installer with the version baked in from the tag, packages a portable zip, and attaches both to a GitHub Release:
 
 ```bat
 git tag v1.2.3
 git push origin v1.2.3
 ```
 
-Workflow `.github/workflows/release.yml` lalu:
-
-1. Membangun OpenSSL 3 **dari sumber resmi** (`openssl/openssl`, tag
-   `openssl-3.5.9`) memakai MSYS2 MinGW - tidak memakai DLL prebuilt pihak
-   ketiga, karena DLL ini ikut dikirim di dalam installer.
-2. Mengompilasi `NetEye.exe` (`build.bat`, Nim + MinGW).
-3. Mengompilasi installer dengan Inno Setup (`NetEye.iss`) - versi diambil
-   dari tag lewat `/DNetEyeVersion=vX.Y.Z`, jadi nama file (`NetEye-Setup-X.Y.Z.exe`)
-   dan `AppVersion` selalu cocok dengan tag.
-4. Membungkus **portable zip** (`NetEye-Portable-X.Y.Z.zip`) berisi
-   `NetEye.exe`, `NetEye.ico`, `sqlite3_64.dll`, `libssl-3-x64.dll`,
-   `libcrypto-3-x64.dll`, dan `LICENSE.txt`.
-5. Membuat **GitHub Release** dengan kedua aset + catatan rilis.
-
-Aset yang terbit per rilis:
-
-| Aset | Isi |
+| Asset | Contents |
 | --- | --- |
-| `NetEye-Setup-X.Y.Z.exe` | Installer per-user (tanpa admin), ikut memasang DLL pendamping |
-| `NetEye-Portable-X.Y.Z.zip` | Zip portabel: ekstrak lalu jalankan `NetEye.exe` |
+| `NetEye-Setup-X.Y.Z.exe` | Per-user installer, bundles the companion DLLs |
+| `NetEye-Portable-X.Y.Z.zip` | Portable zip: extract and run `NetEye.exe` |
 
-Setup untuk push biasa (`ci.yml`) hanya **mengecek build** (compile + smoke
-test) di setiap push/PR ke `master`, tanpa menerbitkan rilis.
+A separate workflow runs a build check on every push and pull request to `master` (compile + smoke test, no release). Toolchain versions for CI are pinned in `.github/actions/neteye-build/action.yml`.
 
-Versi Nim, OpenSSL, dan SQLite yang dipakai CI di-pin lewat input composite
-action `.github/actions/neteye-build/action.yml`. Saat memperbarui DLL
-OpenSSL yang di-pin lokal, naikkan juga input `openssl-version` supaya versi
-lokal dan CI tetap sinkron.
+## Project layout
 
-## Konfigurasi (`NetEye_config.json`)
-
-Dibuat otomatis saat pertama kali dijalankan. Semua bisa diubah tanpa edit kode:
-
-```json
-{
-  "check_interval_online_s": 5,
-  "check_interval_offline_s": 3,
-  "tcp_timeout_s": 3,
-  "offline_confirm_cycles": 2,
-  "hosts": ["1.1.1.1:443", "8.8.8.8:53",
-            "cloudflare-dns.com:443", "one.one.one.one:53"],
-  "adapter_name": "Wi-Fi",
-  "traffic_sample_interval_s": 1,
-  "traffic_flush_samples": 15,
-  "speedtest_enabled": true,
-  "speedtest_download_bytes": 5242880,
-  "speedtest_upload_bytes": 1048576,
-  "speedtest_timeout_s": 45,
-  "display_refresh_s": 0.5,
-  "retention_days": 180
-}
-```
-
-> `speedtest_enabled` mengontrol apakah fitur speed test manual tersedia. Nilai
-> ini punya baris toggle sendiri di layar **Settings** (*Speed test*): saat
-> dimatikan, tombol **RUN TEST** disembunyikan dari dashboard dan tes yang
-> sedang berjalan dibatalkan.
-> `speedtest_download_bytes` / `speedtest_upload_bytes` menentukan volume tes
-> (default 5 MB download + 1 MB upload), dan `speedtest_timeout_s` batas waktu
-> tiap permintaan.
-
-> Jika kecepatan tidak muncul karena nama adapter berbeda, buka layar
-> **Settings** di UI untuk memeriksa/mengubah `adapter_name` pada berkas
-> `NetEye_config.json`.
-
-## File
-
-| File | Fungsi |
-|---|---|
-| `nettime.nim` | Entry point aplikasi GUI (nama internal modul dipertahankan) |
-| `nettime/gui_win32.nim` | Dashboard GUI native (owner-drawn GDI + GDI+) |
-| `nettime/engine.nim` | Loop monitor: konektivitas, trafik, permintaan speed test manual |
-| `nettime/storage.nim` | SQLite: sesi, sampel trafik, bucket usage harian & detail speed test |
-| `nettime/speedtest.nim` | Speed test Cloudflare: ping/jitter, download streaming, upload, progres & batal |
-| `nettime/*.nim` | Config, connmon, traffic, fmt, csqlite |
-| `NetEye.exe` | Aplikasi GUI (tanpa console), ikon tertanam |
-| `NetEye.ico` | Ikon aplikasi (16–256 px, 32-bit) untuk jendela/taskbar/tray + resource `.exe` |
-| `nettime.png` | Gambar sumber resolusi tinggi (512×512); bukan HICON, dipakai bila perlu di UI |
-| `NetEye.rc` / `NetEye_res.o` | Skrip resource Windres & objek hasil kompilasi (ikon `.exe`) |
-| `NetEye.db` | Database SQLite: `state_events`, `speed_samples`, `usage_daily`, `speed_tests` |
-| `NetEye_config.json` | Konfigurasi |
-| `NetEye_state.json` | Status real-time (dibaca app lain) |
-| `start_gui.bat` | Peluncur cepat |
-| `build.bat` | Kompilasi resource ikon (windres) + `NetEye.exe` (dengan `-d:ssl`) |
-| `build_sqlite_dll.bat` | Bangun ulang `sqlite3_64.dll` dari amalgamation resmi (lihat catatan DLL di bagian Build) |
-
-## Cara kerja singkat
-
-1. **Loop monitor** (thread daemon): setiap `check_interval*` detik lakukan
-   TCP connect ke daftar host → tentukan online/offline (dengan konfirmasi
-   2 siklus untuk offline).
-2. Setiap transisi, sesi yang baru berakhir (state + durasi detik) disimpan ke
-   `state_events`.
-3. Setiap `traffic_sample_interval_s` detik, counter `InOctets`/`OutOctets`
-   adapter dibaca → **delta byte** dikumpulkan ke total hari ini (live) dan
-   throughput down/up di-flush berkelompok ke `speed_samples` (kind `traffic`).
-   Total byte hari ini di-upsert ke tabel `usage_daily` (satu baris per hari),
-   jadi agregat 7/30 hari tinggal `SUM` dan tidak menyimpan jutaan baris.
-4. **Speed test hanya saat diminta**: klik **RUN TEST** → GUI membuka layar
-   fokus dan memberi sinyal ke engine. Engine menjalankan tiga fase berurutan —
-   latency (3x TCP connect, rata-rata + jitter), download 5 MB (streaming dengan
-   progres nyata), upload 1 MB — lalu menyimpan satu baris lengkap ke
-   `speed_tests` (plus satu baris kompatibel ke `speed_samples`). Selama tes,
-   GUI menampilkan phase/progress dan bisa dibatalkan lewat **CANCEL TEST**.
-5. Dashboard GUI me-refresh dari `Engine` + query agregat SQLite, termasuk
-   detail speed test terakhir.
-
-## Batasan yang diketahui
-
-- Deteksi online/offline berbasis **konektivitas TCP** ke server publik;
-  internet "terhubung tanpa akses penuh" (captive portal) tetap dianggap online
-  selama handshake TCP diterima.
-- Speed test mengukur throughput ke CDN Cloudflare (bukan server lokal ISP).
-- Trafik pasif mencakup semua trafik pada adapter WiFi yang dikonfigurasi
-  (jaringan lokal ke router ikut terhitung).
-- Monitor harus berjalan agar statistik bertambah; saat mati, tidak ada
-  pencatatan.
-- Hanya untuk Windows (GUI & sampling trafik memakai API Win32).
+| Path | Purpose |
+| --- | --- |
+| `nettime.nim` | Program entry point |
+| `nettime/gui_win32.nim` | Native Win32 dashboard, tray, taskbar overlay, and settings UI |
+| `nettime/engine.nim` | Monitor loop, online/offline sessions, statistics |
+| `nettime/traffic.nim` | Adapter traffic sampling |
+| `nettime/speedtest.nim` | On-demand speed test (Cloudflare) |
+| `nettime/storage.nim` | SQLite persistence |
+| `nettime/config.nim` | Settings (`NetEye_config.json`) |
+| `nettime/netadapter.c` | Windows network-adapter API wrapper (`GetIfTable2`) |
+| `nettime/resources.nim` | Embedded fonts, icons, and assets |
