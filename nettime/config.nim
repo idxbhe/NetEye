@@ -12,7 +12,9 @@ type Config* = object
   tcpTimeoutS*: int64
   offlineConfirmCycles*: int64
   hosts*: seq[string]
-  adapterName*: string
+  adapterName*: string             # alias override (mode 1) + nama tampilan
+  adapterMode*: int                # 0 = auto (default route), 1 = pilih satu, 2 = semua
+  adapterLuid*: uint64             # LUID adapter pilihan (mode 1), diutamakan
   trafficSampleIntervalS*: int64
   trafficFlushSamples*: int64
   speedtestEnabled*: bool          # manual (user-triggered) test tersedia
@@ -37,6 +39,8 @@ proc sameConfig*(a, b: Config): bool =
   a.offlineConfirmCycles == b.offlineConfirmCycles and
   a.hosts == b.hosts and
   a.adapterName == b.adapterName and
+  a.adapterMode == b.adapterMode and
+  a.adapterLuid == b.adapterLuid and
   a.trafficSampleIntervalS == b.trafficSampleIntervalS and
   a.trafficFlushSamples == b.trafficFlushSamples and
   a.speedtestEnabled == b.speedtestEnabled and
@@ -60,6 +64,8 @@ proc defaultConfig*(): Config =
     hosts: @["1.1.1.1:443", "8.8.8.8:53",
              "cloudflare-dns.com:443", "one.one.one.one:53"],
     adapterName: "Wi-Fi",
+    adapterMode: 0,
+    adapterLuid: 0,
     trafficSampleIntervalS: 1,
     trafficFlushSamples: 15,
     speedtestEnabled: true,
@@ -98,6 +104,10 @@ proc applyJson*(cfg: var Config, node: JsonNode) =
         cfg.hosts.add(item.getStr())
   if "adapter_name" in node and node["adapter_name"].kind == JString:
     cfg.adapterName = node["adapter_name"].getStr("Wi-Fi")
+  if "adapter_mode" in node and node["adapter_mode"].kind == JInt:
+    cfg.adapterMode = node["adapter_mode"].getInt(0)
+  if "adapter_luid" in node and node["adapter_luid"].kind in {JInt, JFloat}:
+    cfg.adapterLuid = uint64(node["adapter_luid"].getBiggestInt(0))
   if "traffic_sample_interval_s" in node and node["traffic_sample_interval_s"].kind == JInt:
     cfg.trafficSampleIntervalS = node["traffic_sample_interval_s"].getInt(3)
   if "traffic_flush_samples" in node and node["traffic_flush_samples"].kind == JInt:
@@ -153,6 +163,9 @@ proc normalizeConfig*(cfg: var Config) =
     cfg.hosts = d.hosts
   if cfg.adapterName.len == 0:
     cfg.adapterName = d.adapterName
+  cfg.adapterMode = clamp(cfg.adapterMode, 0, 2)
+  if cfg.adapterMode != 1:
+    cfg.adapterLuid = 0
   cfg.trafficSampleIntervalS = clamp(cfg.trafficSampleIntervalS, 1, 60)
   cfg.trafficFlushSamples = clamp(cfg.trafficFlushSamples, 1, 1000)
   cfg.speedtestDownloadBytes = clamp(cfg.speedtestDownloadBytes, 65536, 268435456)
@@ -197,6 +210,8 @@ proc saveConfig*(path: string, cfg: Config) =
     hostsArr.add(%h)
   node["hosts"] = hostsArr
   node["adapter_name"] = %(cfg.adapterName)
+  node["adapter_mode"] = %(cfg.adapterMode)
+  node["adapter_luid"] = %(cfg.adapterLuid)
   node["traffic_sample_interval_s"] = %(cfg.trafficSampleIntervalS)
   node["traffic_flush_samples"] = %(cfg.trafficFlushSamples)
   node["speedtest_enabled"] = %(cfg.speedtestEnabled)
@@ -216,4 +231,4 @@ proc saveConfig*(path: string, cfg: Config) =
     createDir(splitFile(path).dir)
   except CatchableError:
     discard
-  writeFile(path, node.pretty(2))
+  atomicWriteFile(path, node.pretty(2))

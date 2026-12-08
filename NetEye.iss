@@ -48,11 +48,17 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; %LOCALAPPDATA%\NetEye at runtime - never shipped, never in this folder.
 Source: "NetEye.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "sqlite3_64.dll"; DestDir: "{app}"; Flags: ignoreversion
-; OpenSSL 1.1 (64-bit) - loaded at runtime by the HTTPS speed test
-; (libssl-1_1-x64.dll / libcrypto-1_1-x64.dll, OpenSSL 1.1.1w). Without these
+; OpenSSL 3 (64-bit) - loaded at runtime by the HTTPS speed test
+; (libssl-3-x64.dll / libcrypto-3-x64.dll, OpenSSL 3.5.9). Without these
 ; the speed test fails on a clean install; monitoring/dashboard still work.
-Source: "libssl-1_1-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "libcrypto-1_1-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
+; OpenSSL 1.1.1 reached end-of-life on 2023-09-11 and no longer gets fixes.
+Source: "libssl-3-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "libcrypto-3-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+; Remove the end-of-life OpenSSL 1.1 pair left by an older install/upgrade.
+Type: files; Name: "{app}\libssl-1_1-x64.dll"
+Type: files; Name: "{app}\libcrypto-1_1-x64.dll"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

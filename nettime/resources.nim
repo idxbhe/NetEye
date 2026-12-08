@@ -13,6 +13,8 @@
 #    (NetEye.rc -> NetEye_res.o, linked by build.bat); the file copy in
 #    assets exists only because the GUI loads it with LR_LOADFROMFILE.
 import std/os
+import std/syncio
+import std/atomics
 
 const
   # Embedded at compile time; nothing on disk needs to ship with the app.
@@ -23,6 +25,12 @@ const
   settingNormalBytes* = staticRead("../setting_normal.png")
   settingHoverBytes* = staticRead("../setting_hover.png")
   settingDisableBytes* = staticRead("../setting_disable.png")
+  backNormalBytes* = staticRead("../back_normal.png")
+  backHoverBytes* = staticRead("../back_hover.png")
+  backDisableBytes* = staticRead("../back_disable.png")
+  downNormalBytes* = staticRead("../down_normal.png")
+  downHoverBytes* = staticRead("../down_hover.png")
+  downPressBytes* = staticRead("../down_press.png")
 
 proc dataDir*(): string =
   ## %LOCALAPPDATA%\NetEye - writable per-user home for config/DB/state.
@@ -38,6 +46,33 @@ proc iconsDir*(): string = assetsDir() / "icons"
 proc statePath*(): string = dataDir() / "NetEye_state.json"
 proc dbPath*(): string = dataDir() / "NetEye.db"
 proc windowPosPath*(): string = dataDir() / "NetEye_window.pos"
+
+var gTmpSeq: Atomic[int]
+
+proc atomicWriteFile*(path, content: string) =
+  ## Tulis `content` ke `path` secara atomik: berkas sementara di direktori yang
+  ## sama, flush ke disk, lalu rename menimpa. Crash di tengah tulis tidak bisa
+  ## meninggalkan berkas separuh - pembaca hanya melihat versi lama atau versi
+  ## baru yang utuh.
+  ##
+  ## Nama berkas sementara unik per panggilan, supaya dua penulis (mis. thread
+  ## GUI dan thread monitor untuk berkas yang sama) tidak saling menimpa tmp.
+  let tmp = path & ".tmp" & $gTmpSeq.fetchAdd(1)
+  var f: File
+  if not open(f, tmp, fmWrite):
+    writeFile(path, content)      # fallback: masih lebih baik daripada gagal
+    return
+  try:
+    f.write(content)
+    f.flushFile()
+  finally:
+    f.close()
+  try:
+    moveFile(tmp, path)           # menimpa tujuan, atomik di NTFS
+  except OSError:
+    # Rename bisa gagal (mis. berkas dipegang antivirus): jangan buang data.
+    try: writeFile(path, content) except CatchableError: discard
+    try: removeFile(tmp) except CatchableError: discard
 
 proc extractAsset(dest, bytes: string) =
   ## Write an embedded asset to disk on first run (no-op if already there).
@@ -59,6 +94,12 @@ proc extractEmbeddedAssets*() =
   extractAsset(iconsDir() / "setting_normal.png", settingNormalBytes)
   extractAsset(iconsDir() / "setting_hover.png", settingHoverBytes)
   extractAsset(iconsDir() / "setting_disable.png", settingDisableBytes)
+  extractAsset(iconsDir() / "back_normal.png", backNormalBytes)
+  extractAsset(iconsDir() / "back_hover.png", backHoverBytes)
+  extractAsset(iconsDir() / "back_disable.png", backDisableBytes)
+  extractAsset(iconsDir() / "down_normal.png", downNormalBytes)
+  extractAsset(iconsDir() / "down_hover.png", downHoverBytes)
+  extractAsset(iconsDir() / "down_press.png", downPressBytes)
 
 proc migrateLegacyData*() =
   ## Older builds stored config/DB/state beside the exe. Move any such files

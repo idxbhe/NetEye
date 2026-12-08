@@ -1,15 +1,17 @@
-# gui_win32.nim - Win32 GUI: modern, owner-drawn dark dashboard (GDI, no deps).
+# gui_win32.nim - Win32 GUI: dark dashboard drawn directly into a back-buffered
+# DC (GDI + GDI+ for antialiasing).
 #
-# The whole client area is painted by hand into a double-buffered memory DC.
-# This gives full control over spacing, colour and typography (rounded cards,
-# a donut uptime gauge, live throughput meters and a 24h activity chart)
-# while keeping the binary dependency-free and flicker-free.
+# The whole client area is painted by hand; there is no retained control tree.
+# Rounded cards, live throughput meters and the rolling taskbar speed pill are
+# all drawn here. Runtime dependencies beyond this file: sqlite3_64.dll and,
+# for HTTPS speed tests, the OpenSSL 3 DLLs (see nettime.nim / README.md).
 
 import std/math
 import std/strutils
 import std/times
 import std/locks
 import std/os
+import std/syncio
 
 import config
 import engine
@@ -17,6 +19,7 @@ import fmt
 import resources
 import speedtest
 import storage
+import traffic
 import daytime
 
 # ---------------------------------------------------------------------------
@@ -154,7 +157,14 @@ const
   WM_APP_RESTORE = WM_APP + 1
   WM_APP_ZORDER = WM_APP + 2   # posted by the WinEvent hook thread
   WM_QUIT = 0x0012
+  WM_CAPTURECHANGED = 0x0215
+  WM_SETTINGCHANGE = 0x001A
+  WM_THEMECHANGED = 0x031A
   SIZE_MINIMIZED = 6
+  SIZE_RESTORED = 0
+  SIZE_MAXIMIZED = 2
+  SIZE_MAXSHOW = 3
+  SIZE_MAXHIDE = 4
 
   NIM_ADD = 0
   NIM_DELETE = 2
@@ -174,7 +184,6 @@ const
 
   WS_CHILD = 0x40000000
   WS_EX_TRANSPARENT = 0x00000020
-  WS_CLIPSIBLINGS = 0x04000000
   WS_EX_TOOLWINDOW = 0x00000080
   WS_EX_APPWINDOW = 0x00040000   # borderless window still gets a taskbar button
   WS_EX_TOPMOST = 0x00000008
@@ -197,7 +206,6 @@ const
   KEY_READ = 0x00020019
   KEY_WRITE = 0x00020006
   REG_SZ = 1
-  MF_CHECKED = 0x8
 
   SWP_NOSIZE = 0x0001
   SWP_NOMOVE = 0x0002
@@ -223,6 +231,10 @@ const
   SM_CYSCREEN = 1
   SM_CXICON = 11         # system large icon width (usually 32)
   SM_CXSMICON = 49       # system small icon width (usually 16)
+  SM_XVIRTUALSCREEN = 76
+  SM_YVIRTUALSCREEN = 77
+  SM_CXVIRTUALSCREEN = 78
+  SM_CYVIRTUALSCREEN = 79
   IMAGE_ICON = 1
   LR_LOADFROMFILE = 0x0010
 
@@ -230,8 +242,12 @@ const
   DT_CENTER = 0x00000001
   DT_RIGHT = 0x00000002
   DT_VCENTER = 0x00000004
+  DT_END_ELLIPSIS = 0x00008000
   DT_SINGLELINE = 0x00000020
   DT_NOPREFIX = 0x00000800
+  DT_TOP = 0x00000000
+  DT_CALCRECT = 0x00000400
+  DT_WORDBREAK = 0x00000010
 
   GRADIENT_FILL_RECT_V = 1
 
@@ -284,32 +300,74 @@ const
   BTN_DASH_H = 30
   BTN_START_X = 22
   BTN_START_Y = 456
-  BTN_START_W = 204
+  BTN_START_W = 426    # full card width: START/CANCEL spans the card
   BTN_START_H = 44
-  BTN_BACK_X = 238
-  BTN_BACK_Y = 456
-  BTN_BACK_W = 210
-  BTN_BACK_H = 44
 
-  # Settings screen: two toggles + three speed-unit rows + a back button
+  # Settings screen: two toggles + four speed-unit / adapter rows + back.
+  # The Speed test flag stays in the config but no longer has a row here.
   UI_SET_AUTORUN = 4     # Start with Windows (as tray)
   UI_SET_SPEEDPILL = 5   # Speed indicator on taskbar
-  UI_SET_PILL_UNIT = 6   # Taskbar speed pill unit (click cycles)
-  UI_SET_DASH_UNIT = 7   # Dashboard / history / console unit
-  UI_SET_TEST_UNIT = 8   # Speed-test screen result unit
+  UI_SET_PILL_UNIT = 6   # Taskbar speed pill unit (dropdown)
+  UI_SET_DASH_UNIT = 7   # Dashboard / history / console unit (dropdown)
+  UI_SET_TEST_UNIT = 8   # Speed-test screen result unit (dropdown)
+  UI_SET_ADAPTER = 9     # Network adapter source (dropdown)
+  UI_SET_SPEEDTEST = 10  # Fitur speed test on/off (tanpa baris di layar)
+  # Row Y/H are derived at runtime: an entry is exactly as tall as its wrapped
+  # description, so text can never run underneath a toggle or a dropdown.
   BTN_SET_ROW1_X = 22
   BTN_SET_ROW1_Y = 90
   BTN_SET_ROW_W = 426
-  BTN_SET_ROW_H = 42
-  BTN_SET_ROW_GAP = 6
-  BTN_SET_ROW2_Y = 138
-  BTN_SET_ROW3_Y = 186
-  BTN_SET_ROW4_Y = 234
-  BTN_SET_ROW5_Y = 282
-  BTN_SET_BACK_X = 22
-  BTN_SET_BACK_Y = 364
-  BTN_SET_BACK_W = 204
-  BTN_SET_BACK_H = 44
+  SET_TEXT_X = 40         # left edge of title and description text
+  SET_PAD_TOP = 7         # space above the title
+  SET_TITLE_H = 17        # one title line
+  SET_DESC_GAP = 1        # title -> description
+  SET_DESC_LINE_H = 15    # one description line (detail font)
+  SET_PAD_BOTTOM = 7      # space under the description
+  SET_ROW_GAP = 13        # vertical padding between entries
+  SET_TOGGLE_ZONE = 56    # toggle (34) + right margin (22)
+  SET_FIELD_ZONE = 170    # dropdown field (140) + margins
+  SET_TEXT_GAP = 14       # gap between text and the control zone
+  # Back affordance fused with the page title ("< Settings"): the chevron sits
+  # inline before the heading and the hover box wraps the whole cluster.
+  SET_HDR_X = 16          # hover box left edge (chevron keeps a 6 px inset)
+  SET_HDR_Y = 50
+  SET_HDR_H = 28
+  SET_HDR_W = 141
+  SET_HDR_ICON_X = 22
+  SET_HDR_ICON_Y = 56
+  SET_HDR_TEXT_X = 42
+  SET_HDR_TEXT_W = 108
+  SET_BACK_DEFAULT_Y = 464  # default only; the real Y follows the last entry
+
+type
+  SetKind = enum skToggle, skDropdown
+  SetEntry = object
+    id: int
+    kind: SetKind
+    title: string
+    desc: string
+
+const
+  SET_ENTRIES = [
+    SetEntry(id: UI_SET_AUTORUN, kind: skToggle,
+             title: "Start with Windows (as tray)",
+             desc: "Launch NetEye hidden in the tray when you sign in."),
+    SetEntry(id: UI_SET_SPEEDPILL, kind: skToggle,
+             title: "Speed indicator on taskbar",
+             desc: "Live download / upload speeds beside the tray clock."),
+    SetEntry(id: UI_SET_PILL_UNIT, kind: skDropdown,
+             title: "Taskbar speed unit",
+             desc: "Display unit for the taskbar speed pill."),
+    SetEntry(id: UI_SET_DASH_UNIT, kind: skDropdown,
+             title: "Dashboard speed unit",
+             desc: "Traffic, history and dashboard output."),
+    SetEntry(id: UI_SET_TEST_UNIT, kind: skDropdown,
+             title: "Speed test result unit",
+             desc: "Numbers shown on the speed test screen."),
+    SetEntry(id: UI_SET_ADAPTER, kind: skDropdown,
+             title: "Network adapter",
+             desc: "Auto follows the active route; pick one or all adapters."),
+  ]
 
   PILL_W = 196
   PILL_H = 30
@@ -328,13 +386,10 @@ const
   C_MUTED    = rgb(145, 155, 176) # secondary text
   C_DIM      = rgb(96, 106, 128)  # tertiary text
   C_GREEN    = rgb(46, 204, 113)
-  C_GREEN_D  = rgb(28, 122, 76)
   C_RED      = rgb(255, 94, 94)
-  C_RED_D    = rgb(120, 44, 48)
   C_BLUE     = rgb(77, 163, 255)
   C_PURPLE   = rgb(179, 136, 255)
   C_YELLOW   = rgb(241, 196, 15)
-  C_WHITE    = rgb(255, 255, 255)
   C_TRACK    = rgb(38, 47, 65)
 
 # ---------------------------------------------------------------------------
@@ -364,8 +419,6 @@ proc beginPaint(h: pointer, ps: ptr PaintStruct): pointer {.dynlib: "user32", im
 proc endPaint(h: pointer, ps: ptr PaintStruct): cint {.dynlib: "user32", importc: "EndPaint".}
 proc getSystemMetrics(index: cint): cint {.dynlib: "user32", importc: "GetSystemMetrics".}
 proc getClientRect(h: pointer, r: ptr RectStruct): cint {.dynlib: "user32", importc: "GetClientRect".}
-proc adjustWindowRectEx(r: ptr RectStruct, style: cuint, menu: cint,
-  exStyle: cuint): cint {.dynlib: "user32", importc: "AdjustWindowRectEx".}
 proc setProcessDPIAware(): cint {.dynlib: "user32", importc: "SetProcessDPIAware".}
 proc setWindowPos(h, after: pointer, x, y, cx, cy: cint, flags: cuint): cint {.
   dynlib: "user32", importc: "SetWindowPos".}
@@ -393,8 +446,6 @@ proc destroyMenu(menu: pointer): cint {.dynlib: "user32", importc: "DestroyMenu"
 proc destroyWindow(h: pointer): cint {.dynlib: "user32", importc: "DestroyWindow".}
 proc getModuleHandleW(name: pointer): pointer {.dynlib: "kernel32", importc: "GetModuleHandleW".}
 proc getModuleFileNameW(hModule: pointer, buf: ptr uint16, size: cuint): cuint {.dynlib: "kernel32", importc: "GetModuleFileNameW".}
-proc getComputerNameW(buf: ptr uint16, size: ptr cint): cint {.
-  dynlib: "kernel32", importc: "GetComputerNameW".}
 # WLAN API - dipakai untuk membaca SSID jaringan yang sedang tersambung.
 proc wlanOpenHandle(ver: cint, reserved: pointer, negVer: ptr cint,
   handle: ptr pointer): cint {.dynlib: "wlanapi", importc: "WlanOpenHandle".}
@@ -420,6 +471,8 @@ proc getWindowLongPtrW(h: pointer, index: cint): int {.
   dynlib: "user32", importc: "GetWindowLongPtrW".}
 proc setWindowLongPtrW(h: pointer, index: cint, value: int): int {.
   dynlib: "user32", importc: "SetWindowLongPtrW".}
+proc setCapture(h: pointer): pointer {.dynlib: "user32", importc: "SetCapture".}
+proc releaseCapture(): cint {.dynlib: "user32", importc: "ReleaseCapture".}
 proc setLayeredWindowAttributes(h: pointer, key: cuint, alpha: uint8,
   flags: cuint): cint {.dynlib: "user32", importc: "SetLayeredWindowAttributes".}
 proc setWinEventHook(eventMin, eventMax: cuint, hmod: pointer, cb: pointer,
@@ -517,16 +570,14 @@ proc getStockObject(index: cint): pointer {.dynlib: "gdi32", importc: "GetStockO
 proc createPen(style, width: cint, color: cuint): pointer {.dynlib: "gdi32", importc: "CreatePen".}
 proc selectObject(dc, obj: pointer): pointer {.dynlib: "gdi32", importc: "SelectObject".}
 proc deleteObject(obj: pointer): cint {.dynlib: "gdi32", importc: "DeleteObject".}
+proc deleteDC(dc: pointer): cint {.dynlib: "gdi32", importc: "DeleteDC".}
 proc fillRect(dc: pointer, r: ptr RectStruct, brush: pointer): cint {.dynlib: "user32", importc: "FillRect".}
 proc roundRect(dc: pointer, x1, y1, x2, y2, w, h: cint): cint {.dynlib: "gdi32", importc: "RoundRect".}
 proc ellipse(dc: pointer, x1, y1, x2, y2: cint): cint {.dynlib: "gdi32", importc: "Ellipse".}
-proc pie(dc: pointer, x1, y1, x2, y2, xr1, yr1, xr2, yr2: cint): cint {.dynlib: "gdi32", importc: "Pie".}
 proc setTextColor(dc: pointer, color: cuint): cuint {.dynlib: "gdi32", importc: "SetTextColor".}
 proc setBkMode(dc: pointer, mode: cint): cint {.dynlib: "gdi32", importc: "SetBkMode".}
 proc createFontW(h, w, esc, orient, weight: cint, italic, under, strike, charset,
   outp, clip, quality, pitchfam: cuint, face: ptr uint16): pointer {.dynlib: "gdi32", importc: "CreateFontW".}
-proc getTextFaceW(dc: pointer, n: cint, outBuf: ptr uint16): cint {.
-  dynlib: "gdi32", importc: "GetTextFaceW".}
 proc drawTextW(dc: pointer, txt: ptr uint16, count: cint, r: ptr RectStruct,
   flags: cuint): cint {.dynlib: "user32", importc: "DrawTextW".}
 proc moveToEx(dc: pointer, x, y: cint, old: ptr cint): cint {.dynlib: "gdi32", importc: "MoveToEx".}
@@ -582,6 +633,91 @@ proc toWide(s: string): seq[uint16] =
       result[k] = uint16(0xdc00'u32 or (cp and 0x3ff'u32)); k += 1
   result[k] = 0
 
+proc bytesToUtf8Lossy(bytes: openArray[byte]): string =
+  ## Decode a raw byte string that is supposed to be UTF-8 (the 802.11 SSID
+  ## ucSSID field is raw bytes, NOT UTF-16). If the whole range is valid
+  ## UTF-8 it is returned unchanged; otherwise each byte is decoded as
+  ## Latin-1, which is how legacy networks encode non-ASCII SSIDs. The
+  ## result is always valid UTF-8, safe for toWide().
+  proc isValidUtf8(bs: openArray[byte]): bool =
+    var i = 0
+    while i < bs.len:
+      let b = bs[i]
+      if b < 0x80'u8:
+        inc i
+      elif (b and 0xe0'u8) == 0xc0'u8 and i + 1 < bs.len and
+           (bs[i + 1] and 0xc0'u8) == 0x80'u8 and (b and 0x1e'u8) != 0:
+        i += 2
+      elif (b and 0xf0'u8) == 0xe0'u8 and i + 2 < bs.len and
+           (bs[i + 1] and 0xc0'u8) == 0x80'u8 and
+           (bs[i + 2] and 0xc0'u8) == 0x80'u8:
+        i += 3
+      elif (b and 0xf8'u8) == 0xf0'u8 and i + 3 < bs.len and
+           (bs[i + 1] and 0xc0'u8) == 0x80'u8 and
+           (bs[i + 2] and 0xc0'u8) == 0x80'u8 and
+           (bs[i + 3] and 0xc0'u8) == 0x80'u8:
+        i += 4
+      else:
+        return false
+    true
+  if isValidUtf8(bytes):
+    result = newString(bytes.len)
+    for i, b in bytes:
+      result[i] = char(b)
+    return
+  # Legacy fallback: every byte is a Latin-1 codepoint (U+0000..U+00FF).
+  result = ""
+  for b in bytes:
+    let cp = uint32(b)
+    if cp < 0x80:
+      result.add(char(cp))
+    elif cp < 0x800:
+      result.add(char(0xc0'u32 or (cp shr 6)))
+      result.add(char(0x80'u32 or (cp and 0x3f'u32)))
+    else:
+      result.add(char(0xe0'u32 or (cp shr 12)))
+      result.add(char(0x80'u32 or ((cp shr 6) and 0x3f'u32)))
+      result.add(char(0x80'u32 or (cp and 0x3f'u32)))
+
+proc wideToUtf8(p: ptr uint16, maxUnits: int = -1): string =
+  ## UTF-16 -> UTF-8. Stops at a NUL (or maxUnits). Surrogate pairs are
+  ## combined, so non-ASCII paths, host names and SSIDs stay intact.
+  result = ""
+  let u = cast[ptr UncheckedArray[uint16]](p)
+  var i = 0
+  while maxUnits < 0 or i < maxUnits:
+    let unit = u[i]
+    if unit == 0: break
+    inc i
+    var cp: uint32
+    if unit >= 0xd800'u16 and unit <= 0xdbff'u16 and
+       (maxUnits < 0 or i < maxUnits):
+      let lo = u[i]
+      if lo >= 0xdc00'u16 and lo <= 0xdfff'u16:
+        inc i
+        cp = 0x10000'u32 + ((uint32(unit) - 0xd800'u32) shl 10) +
+             (uint32(lo) - 0xdc00'u32)
+      else:
+        cp = 0xfffd'u32        # high surrogate without a pair
+    elif unit >= 0xdc00'u16 and unit <= 0xdfff'u16:
+      cp = 0xfffd'u32          # stray low surrogate
+    else:
+      cp = uint32(unit)
+    if cp < 0x80:
+      result.add(char(cp))
+    elif cp < 0x800:
+      result.add(char(0xc0'u32 or (cp shr 6)))
+      result.add(char(0x80'u32 or (cp and 0x3f)))
+    elif cp < 0x10000:
+      result.add(char(0xe0'u32 or (cp shr 12)))
+      result.add(char(0x80'u32 or ((cp shr 6) and 0x3f)))
+      result.add(char(0x80'u32 or (cp and 0x3f)))
+    else:
+      result.add(char(0xf0'u32 or (cp shr 18)))
+      result.add(char(0x80'u32 or ((cp shr 12) and 0x3f)))
+      result.add(char(0x80'u32 or ((cp shr 6) and 0x3f)))
+      result.add(char(0x80'u32 or (cp and 0x3f)))
+
 # ---------------------------------------------------------------------------
 # Global resources + cached snapshot
 # ---------------------------------------------------------------------------
@@ -589,6 +725,7 @@ var
   # One family, one coherent scale: value(16) / row(12) / label(10) /
   # tiny(9). The taskbar pill keeps its own antialiased faces.
   gFontValue, gFontRow, gFontRowVal, gFontLabel, gFontTiny: pointer = nil
+  gFontDesc: pointer = nil      # settings descriptions (1 pt under row)
   gFontTraffic: pointer = nil   # 11px for UP / DOWN labels and their values
   gFontSpeed, gFontSpeedArrow: pointer = nil
   gBgBrush: pointer = nil
@@ -609,11 +746,27 @@ var
   gSettingIconNormal: pointer = nil
   gSettingIconHover: pointer = nil
   gSettingIconDisable: pointer = nil
+  gBackIconNormal: pointer = nil
+  gBackIconHover: pointer = nil
+  gBackIconDisable: pointer = nil
+  gDownIconNormal: pointer = nil
+  gDownIconHover: pointer = nil
+  gDownIconPress: pointer = nil
 
   # screen navigation + client buttons
   gScreen = scDashboard
   gUiHover = UI_NONE
   gUiPressed = UI_NONE
+
+  # settings dropdown (open list): UI_SET_* id of the row whose list is open,
+  # hovered/pressed item index (-1 = none), and the current option set. The
+  # option list is built once when the list opens, so a repaint never re-reads
+  # the adapter table while the user is pointing at a row.
+  gDropId = 0
+  gDropHover = -1
+  gDropPressed = -1
+  gDropItems: seq[string] = @[]
+  gDropLuids: seq[uint64] = @[]   # only for UI_SET_ADAPTER, parallel to items
 
   # speed test snapshot (dari Engine.testState / lastDetail)
   gTestRunning = false
@@ -627,6 +780,8 @@ var
   gLastSeenGen: uint64 = 0
   gLastDetail: SpeedTestResult
   gHist: seq[SpeedTestResult] = @[]
+  gSpeedTargetDown: int64 = 0   # 0 = unknown; shown as the download target
+  gSpeedTargetUp: int64 = 0
 
   # taskbar speed indicator (embedded as a child of Shell_TrayWnd)
   gSpeedHwnd: pointer = nil
@@ -651,6 +806,8 @@ var
   gZorderHookThread: Thread[void]      # hook owner thread
   gZorderHookThreadId: cuint = 0
   gZorderHookRun = false
+  gZorderHookLock: Lock                # guards id publication + run flag across threads
+  gZorderHookLockReady = false         # lazy init (module lifetime, never deinitialized)
   gZorderLastEmit: float64 = 0.0       # coalescing edge (epoch seconds)
   gZorderNotifyHwnd: pointer = nil     # where WM_APP_ZORDER is posted
 
@@ -669,6 +826,7 @@ var
 
   gStatus = "STARTING"
   gStatusColor = C_YELLOW
+  gStorageNotifyHwnd: pointer = nil  # window to repaint when a storage error lands
   gDur = 0.0
   gDown, gUp, gLat = 0.0
   gPeakDown = 1_000_000.0
@@ -678,16 +836,29 @@ var
   gTestTs: int64 = 0
   gTodayOn, gTodayOff = 0.0
   gWeekOn, gWeekOff = 0.0
-  gAllOn, gAllOff = 0.0
-  gHours: array[24, tuple[online, offline: float64]]
+  gMonthOn, gMonthOff = 0.0
+  # 24h buckets are no longer rendered; engine.uptimePerHour() stays in the
+  # engine as a tested API but is not queried per tick.
   # internet usage (bytes): today is live from the engine, 7/30 days from DB
   gUseTodayDown, gUseTodayUp: uint64 = 0
   gUseWeekDown, gUseWeekUp: uint64 = 0
   gUseMonthDown, gUseMonthUp: uint64 = 0
-  gAdapter = ""
-  gDeviceName = ""
+  gAdapter = ""            # adapter yang benar-benar dipakai sampler
+  gAdapterOk = false       # false = belum ada jalur/adapter yang bisa dibaca
+  gAdapterMode = 0
+  gAdapterPickName = ""    # adapter pilihan user (mode pick), untuk label
+  gAdapterPickLuid: uint64 = 0
+  gAdapterList: seq[NetaAdapter] = @[]   # cache dropdown settings
   gNetworkName = ""
   gNow: int64 = 0
+  # Render-side copy of the cfg fields painting needs. Refreshed from
+  # snapshotCfg() on every tick, so no paint or hit-test path reads cfg owned
+  # by the engine thread. Settings toggles update these immediately.
+  gShowSpeedPill = true
+  gSpeedtestEnabled = true
+  gPillUnitMode = SPEED_UNIT_BYTES_1024
+  gDashUnitMode = SPEED_UNIT_BITS
+  gTestUnitMode = SPEED_UNIT_BYTES_1024
 
 proc setStartInTray*(v: bool) =
   ## Called from nettime.nim before runGuiWin32: start hidden in the tray.
@@ -751,11 +922,13 @@ proc roundBox(dc: pointer, x, y, w, h, rad: int, color: cuint) =
         discard gdipFillEllipse(g, b, cfloat(x + w - 2*r), cfloat(y + h - 2*r), cfloat(2*r), cfloat(2*r))
       discard gdipDeleteBrush(b)
     return
-  # GDI fallback
+  # GDI fallback. RoundRect wants the corner ELLIPSE size; the GDI+ path
+  # treats `rad` as a radius, so double it here to match.
+  let fr = min(rad, min(w, h) div 2)
   let br = createSolidBrush(color)
   let old = selectObject(dc, br)
   discard roundRect(dc, cint(x), cint(y), cint(x + w), cint(y + h),
-                    cint(rad), cint(rad))
+                    cint(2 * fr), cint(2 * fr))
   discard selectObject(dc, old)
   discard deleteObject(br)
 
@@ -783,8 +956,9 @@ proc roundBorder(dc: pointer, x, y, w, h, rad: int, color: cuint,
   let pen = createPen(PS_SOLID, cint(width), color)
   let oldp = selectObject(dc, pen)
   let oldb = selectObject(dc, getStockObject(NULL_BRUSH))
+  let fr = min(rad, min(w, h) div 2)   # match the GDI+ path: rad is a radius
   discard roundRect(dc, cint(x), cint(y), cint(x + w), cint(y + h),
-                    cint(rad), cint(rad))
+                    cint(2 * fr), cint(2 * fr))
   discard selectObject(dc, oldb)
   discard selectObject(dc, oldp)
   discard deleteObject(pen)
@@ -863,13 +1037,17 @@ proc text(dc: pointer, x, y, w, h: int, s: string, font: pointer,
   r.left = cint(x); r.top = cint(y)
   r.right = cint(x + w); r.bottom = cint(y + h)
   let ws = toWide(s)
-  let old = selectObject(dc, font)
+  # A missing font must not leave the DC without one: fall back to the body
+  # font so the run still draws with a sane face.
+  let useFont = if font != nil: font else: gFontRow
+  let old = if useFont != nil: selectObject(dc, useFont) else: nil
   discard setTextColor(dc, color)
   discard drawTextW(dc, cast[ptr uint16](addr ws[0]), cint(-1), addr r,
                     cuint(flags))
-  discard selectObject(dc, old)
+  if old != nil:
+    discard selectObject(dc, old)
 
-proc aaCircle(dc: pointer, cx, cy, r: int, fill, outline: cuint,
+proc aaCircle(cx, cy, r: int, fill, outline: cuint,
               strokeW: cfloat = 0.0): bool =
   ## Anti-aliased circle via the frame's GDI+ Graphics (no per-call create).
   if not gGdiplusOk or gPaintGfx == nil: return false
@@ -891,7 +1069,7 @@ proc aaCircle(dc: pointer, cx, cy, r: int, fill, outline: cuint,
   true
 
 proc dot(dc: pointer, cx, cy, r: int, color: cuint) =
-  if aaCircle(dc, cx, cy, r, color, 0'u32): return
+  if aaCircle(cx, cy, r, color, 0'u32): return
   let br = createSolidBrush(color)
   let old = selectObject(dc, br)
   discard ellipse(dc, cint(cx - r), cint(cy - r), cint(cx + r), cint(cy + r))
@@ -914,38 +1092,6 @@ proc meter(dc: pointer, x, y, w, h: int, frac: float64, color: cuint) =
   if fw >= h:
     roundBox(dc, x, y, fw, h, rad, color)
 
-proc gauge(dc: pointer, cx, cy, r, thick: int, frac: float64,
-           fill: cuint, label: string) =
-  # track ring
-  var br = createSolidBrush(C_TRACK)
-  var old = selectObject(dc, br)
-  discard pie(dc, cint(cx - r), cint(cy - r), cint(cx + r), cint(cy + r),
-              cint(cx + r), cint(cy), cint(cx + r), cint(cy))
-  discard selectObject(dc, old)
-  discard deleteObject(br)
-  # progress wedge (clockwise from 12 o'clock)
-  if frac > 0.001:
-    let f = min(1.0, frac)
-    let a = (90.0 - 360.0 * f) * PI / 180.0
-    let sx = cint(cx.float64 + r.float64 * cos(a))
-    let sy = cint(cy.float64 - r.float64 * sin(a))
-    br = createSolidBrush(fill)
-    old = selectObject(dc, br)
-    discard pie(dc, cint(cx - r), cint(cy - r), cint(cx + r), cint(cy + r),
-                sx, sy, cint(cx), cint(cy - r))
-    discard selectObject(dc, old)
-    discard deleteObject(br)
-  # punch the hole
-  let inner = r - thick
-  br = createSolidBrush(C_CARD)
-  old = selectObject(dc, br)
-  discard ellipse(dc, cint(cx - inner), cint(cy - inner),
-                  cint(cx + inner), cint(cy + inner))
-  discard selectObject(dc, old)
-  discard deleteObject(br)
-  text(dc, cx - r, cy - 10, r * 2, 20, label, gFontRowVal, C_TEXT,
-       DT_CENTER or DT_VCENTER or DT_SINGLELINE or DT_NOPREFIX)
-
 proc availability(on, off: float64): float64 =
   let total = on + off
   if total <= 0.0: 0.0 else: 100.0 * on / total
@@ -966,10 +1112,13 @@ proc collectTrafficLight(e: var Engine) =
   ## per-hour buckets) stays on its slower schedule - none of it is visible
   ## while the dashboard is hidden in the tray.
   let snap = e.snapshotLive()
+  let cfg = e.snapshotCfg()
   gDown = snap.downBps
   gUp = snap.upBps
   gLat = snap.latencyMs
   gStatus = snap.current
+  gPillUnitMode = cfg.speedPillUnit
+  gShowSpeedPill = cfg.showSpeedPill
 
 proc collectData(e: var Engine) =
   let now = epochTime()
@@ -986,20 +1135,28 @@ proc collectData(e: var Engine) =
   gDown = snap.downBps
   gUp = snap.upBps
   gLat = snap.latencyMs
-  gTestOk = snap.lastTest.ok
-  gTestDl = snap.lastTest.downBps
-  gTestUl = snap.lastTest.upBps
-  gTestTs = snap.lastTest.ts
-  gLastDetail = snap.lastDetail
+  # The DB snapshot can lag a test that just finished (the engine persists it
+  # on its next loop pass), so only accept a snapshot at least as new as the
+  # result already on screen. Otherwise a fresh result would be overwritten by
+  # the previous one for the rest of the tick.
+  if snap.lastDetail.ts >= gLastDetail.ts:
+    gLastDetail = snap.lastDetail
+  if snap.lastTest.ts >= gTestTs:
+    gTestOk = snap.lastTest.ok
+    gTestDl = snap.lastTest.downBps
+    gTestUl = snap.lastTest.upBps
+    gTestTs = snap.lastTest.ts
 
   let day0 = localDayStart(now)
-  let tToday = e.uptimeTotals(day0, -1, now)
-  let tWeek = e.uptimeTotals(int64(now) - 7 * 86400'i64, -1, now)
-  let tAll = e.uptimeTotals(now = now)
+  # Satu scan DB untuk today/week/month (dulu tiga scan penuh per tick).
+  let tWin = e.uptimeTotalsMany([day0, int64(now) - 7 * 86400'i64,
+                                 int64(now) - 30 * 86400'i64], now)
+  let tToday = tWin[0]
+  let tWeek = tWin[1]
+  let tMonth = tWin[2]
   gTodayOn = tToday.online; gTodayOff = tToday.offline
   gWeekOn = tWeek.online; gWeekOff = tWeek.offline
-  gAllOn = tAll.online; gAllOff = tAll.offline
-  gHours = e.uptimePerHour(day0, now)
+  gMonthOn = tMonth.online; gMonthOff = tMonth.offline
 
   # Usage: past days come from the daily buckets in SQLite; today is the live
   # in-memory counter (exclude today's bucket from the SUM to avoid counting
@@ -1016,16 +1173,34 @@ proc collectData(e: var Engine) =
 
   gPeakDown = max(max(gPeakDown * 0.998, gDown * 1.15), 1_000_000.0)
   gPeakUp = max(max(gPeakUp * 0.998, gUp * 1.15), 300_000.0)
-  gAdapter = cfg.adapterName
+  # Sumber counter trafik dipilih engine (auto/pick/all); tampilkan yang
+  # benar-benar dipakai, bukan nama dari config.
+  let astat = e.adapterStatus()
+  gAdapterMode = astat.mode
+  gAdapterPickName = cfg.adapterName
+  gAdapterPickLuid = cfg.adapterLuid
+  gAdapterOk = astat.ok
+  gAdapter = if astat.active.len > 0: astat.active
+             elif astat.mode == AdapterAll: "All adapters"
+             else: "none found"
+  gShowSpeedPill = cfg.showSpeedPill
+  gSpeedtestEnabled = cfg.speedtestEnabled
+  gPillUnitMode = cfg.speedPillUnit
+  gDashUnitMode = cfg.dashboardSpeedUnit
+  gTestUnitMode = cfg.speedTestUnit
+  gSpeedTargetDown = cfg.speedtestDownloadBytes
+  gSpeedTargetUp = cfg.speedtestUploadBytes
 
 # ---------------------------------------------------------------------------
 # Custom titlebar helpers
 # ---------------------------------------------------------------------------
 proc mouseClient(lp: int): tuple[x, y: int] =
-  ## Lo/hi words of a mouse lParam are client coordinates (or screen coords for
-  ## WM_NCHITTEST - the caller converts those with GetWindowRect).
+  ## Lo/hi words of a mouse lParam are SIGNED 16-bit coordinates (client, or
+  ## screen coords for WM_NCHITTEST - the caller converts those). Keeping the
+  ## sign is what makes a window on a left/top monitor hit-testable.
   let u = cast[uint](lp)
-  (int(u and 0xffff'u), int((u shr 16) and 0xffff'u))
+  (int(cast[int16](u and 0xffff'u)),
+   int(cast[int16]((u shr 16) and 0xffff'u)))
 
 proc titleBtnAt(x, y: int): int =
   if y >= TB_BTN_Y and y < TB_BTN_Y + TB_BTN_H:
@@ -1043,7 +1218,8 @@ proc titleButton(dc: pointer, x, kind: int) =
     elif hot: (if kind == 2: rgb(196, 50, 56) else: rgb(46, 58, 80))
     else: 0'u32
   if bg != 0'u32:
-    rectFill(dc, x, TB_BTN_Y, TB_BTN_W, TB_BTN_H, bg)
+    # Slight rounding on the hover / press fill (full-size fill, no height change)
+    roundBox(dc, x, TB_BTN_Y, TB_BTN_W, TB_BTN_H, 3, bg)
   let cx = x + TB_BTN_W div 2
   let cy = TB_BTN_Y + TB_BTN_H div 2
   let ink = C_TEXT
@@ -1080,6 +1256,7 @@ proc titleButton(dc: pointer, x, kind: int) =
 # Client-area UI buttons + screen state
 # ---------------------------------------------------------------------------
 proc settingsMenuCommand(hwnd: pointer, cmd: cuint)   # forward
+proc closeDropdown()                                 # forward
 proc pillUnitMode(): int                              # forward
 proc dashUnitMode(): int                              # forward
 proc testUnitMode(): int                              # forward
@@ -1087,29 +1264,73 @@ proc testUnitMode(): int                              # forward
 proc inRect(x, y, rx, ry, rw, rh: int): bool =
   x >= rx and x < rx + rw and y >= ry and y < ry + rh
 
+# --- settings entry geometry ------------------------------------------------
+# The entry list is fixed at compile time and measured once: each row grows
+# with its wrapped description, so text never hides under a control.
+var
+  gSetRowY: array[SET_ENTRIES.len, int]
+  gSetRowH: array[SET_ENTRIES.len, int]
+  gSetBackY = SET_BACK_DEFAULT_Y
+  gSetLayoutDone = false
+
+proc setTextW(i: int): int =
+  ## Lebar teks baris i: berhenti sebelum zona toggle / dropdown.
+  let z = if SET_ENTRIES[i].kind == skDropdown: SET_FIELD_ZONE else: SET_TOGGLE_ZONE
+  BTN_SET_ROW_W - (SET_TEXT_X - BTN_SET_ROW1_X) - z - SET_TEXT_GAP
+
+proc measureLines(s: string, w: int, font: pointer): int =
+  ## Jumlah baris hasil wrap GDI pada lebar w (DT_CALCRECT).
+  let sdc = getDC(nil)
+  if sdc == nil: return 1
+  let old = if font != nil: selectObject(sdc, font) else: nil
+  var r: RectStruct
+  r.left = 0
+  r.top = 0
+  r.right = cint(w)
+  r.bottom = 0
+  let ws = toWide(s)
+  discard drawTextW(sdc, cast[ptr uint16](addr ws[0]), cint(-1), addr r,
+                    cuint(DT_CALCRECT or DT_WORDBREAK or DT_NOPREFIX))
+  if old != nil:
+    discard selectObject(sdc, old)
+  discard releaseDC(nil, sdc)
+  result = max(1, (int(r.bottom) - int(r.top) + SET_DESC_LINE_H - 1) div
+                  SET_DESC_LINE_H)
+
+proc buildSettingsLayout() =
+  gSetLayoutDone = true
+  var y = BTN_SET_ROW1_Y
+  for i in 0 ..< SET_ENTRIES.len:
+    let lines = measureLines(SET_ENTRIES[i].desc, setTextW(i), gFontDesc)
+    gSetRowY[i] = y
+    gSetRowH[i] = SET_PAD_TOP + SET_TITLE_H + SET_DESC_GAP +
+                  lines * SET_DESC_LINE_H + SET_PAD_BOTTOM
+    y += gSetRowH[i] + SET_ROW_GAP
+  gSetBackY = y - SET_ROW_GAP + 12
+
+proc ensureSettingsLayout() =
+  if not gSetLayoutDone: buildSettingsLayout()
+
+proc setRowIndex(id: int): int =
+  for i in 0 ..< SET_ENTRIES.len:
+    if SET_ENTRIES[i].id == id: return i
+  -1
+
 proc uiButtonAt(x, y: int): int =
   if gScreen == scDashboard:
-    if gEng != nil and gEng[].cfg.speedtestEnabled and
+    if gEng != nil and gSpeedtestEnabled and
        inRect(x, y, BTN_DASH_X, BTN_DASH_Y, BTN_DASH_W, BTN_DASH_H):
       return UI_RUN
   elif gScreen == scSettings:
-    if inRect(x, y, BTN_SET_ROW1_X, BTN_SET_ROW1_Y, BTN_SET_ROW_W, BTN_SET_ROW_H):
-      return UI_SET_AUTORUN
-    if inRect(x, y, BTN_SET_ROW1_X, BTN_SET_ROW2_Y, BTN_SET_ROW_W, BTN_SET_ROW_H):
-      return UI_SET_SPEEDPILL
-    if inRect(x, y, BTN_SET_ROW1_X, BTN_SET_ROW3_Y, BTN_SET_ROW_W, BTN_SET_ROW_H):
-      return UI_SET_PILL_UNIT
-    if inRect(x, y, BTN_SET_ROW1_X, BTN_SET_ROW4_Y, BTN_SET_ROW_W, BTN_SET_ROW_H):
-      return UI_SET_DASH_UNIT
-    if inRect(x, y, BTN_SET_ROW1_X, BTN_SET_ROW5_Y, BTN_SET_ROW_W, BTN_SET_ROW_H):
-      return UI_SET_TEST_UNIT
-    if inRect(x, y, BTN_SET_BACK_X, BTN_SET_BACK_Y, BTN_SET_BACK_W, BTN_SET_BACK_H):
-      return UI_BACK
+    ensureSettingsLayout()
+    for i in 0 ..< SET_ENTRIES.len:
+      if inRect(x, y, BTN_SET_ROW1_X, gSetRowY[i], BTN_SET_ROW_W, gSetRowH[i]):
+        return SET_ENTRIES[i].id
+    if inRect(x, y, SET_HDR_X, SET_HDR_Y, SET_HDR_W, SET_HDR_H): return UI_BACK
   else:
+    if inRect(x, y, SET_HDR_X, SET_HDR_Y, SET_HDR_W, SET_HDR_H): return UI_BACK
     if inRect(x, y, BTN_START_X, BTN_START_Y, BTN_START_W, BTN_START_H):
       return UI_START
-    if inRect(x, y, BTN_BACK_X, BTN_BACK_Y, BTN_BACK_W, BTN_BACK_H):
-      return UI_BACK
   UI_NONE
 
 proc uiButton(dc: pointer, x, y, w, h: int, caption: string,
@@ -1152,6 +1373,8 @@ proc applyLastDetail() =
   gTestDownOk = gLastDetail.downOk
   gTestUpOk = gLastDetail.upOk
   gTestRunning = false
+  gTestOk = gLastDetail.ts > 0
+  gTestTs = max(gTestTs, gLastDetail.ts)
   gTestPhase = (if gLastDetail.ts > 0: tpFinished else: tpIdle)
   gTestProgress = (if gLastDetail.ts > 0: 1.0 else: 0.0)
 
@@ -1159,10 +1382,14 @@ proc switchScreen(hwnd: pointer, s: GuiScreen) =
   gScreen = s
   gUiHover = UI_NONE
   gUiPressed = UI_NONE
+  closeDropdown()
   if s == scSpeedTest:
     syncLastDetail(gEng)
     applyLastDetail()
     loadHistory(gEng)
+  elif s == scSettings:
+    # Daftar adapter hanya dibaca saat layar dibuka, bukan tiap paint.
+    gAdapterList = traffic.listAdapters()
   discard invalidateRect(hwnd, nil, 0)
 
 proc requestSpeedTest() =
@@ -1212,6 +1439,10 @@ proc pollTestState(e: var Engine) =
         pingOk: s.pingOk, downOk: s.downOk, upOk: s.upOk,
         errPing: s.errPing, errDown: s.errDown, errUp: s.errUp,
         ok: s.ok)
+      # Watermark for the snapshot path: the DB row lags this result, so a
+      # collectData() before the engine persists it must not override it.
+      gTestOk = s.ok
+      gTestTs = s.ts
       justFinished = true
   if justFinished:
     applyLastDetail()
@@ -1238,6 +1469,15 @@ proc renderTitleBar(dc: pointer) =
          DT_CENTER or DT_VCENTER or DT_SINGLELINE or DT_NOPREFIX)
   text(dc, 44, 4, 140, 20, "NetEye", gFontValue, C_TEXT)
   text(dc, 45, 24, 140, 12, "INTERNET MONITOR", gFontTiny, C_MUTED)
+  # Storage-failure badge: shown whenever any persistence call has failed
+  # this session. Passive indicator (no interactions); the count comes from
+  # the storage error counter, which the engine/GUI both bump.
+  let dbErrs = storageErrorCount()
+  if dbErrs > 0:
+    dot(dc, 250, TITLE_H div 2, 4, C_RED)
+    text(dc, 258, TITLE_H div 2 - 7, 74, 14,
+         "DB ERR " & $min(dbErrs, 9999'i64), gFontTiny, C_RED,
+         DT_VCENTER or DT_SINGLELINE or DT_NOPREFIX)
   titleButton(dc, TB_MIN_X, 1)
   titleButton(dc, TB_CLOSE_X, 2)
   # --- gear button: lebih kecil, di samping kanan judul ---
@@ -1247,7 +1487,7 @@ proc renderTitleBar(dc: pointer) =
                elif gearHot: rgb(46, 58, 80)
                else: 0'u32
   if gearBg != 0'u32:
-    rectFill(dc, GEAR_BTN_X, GEAR_BTN_Y, GEAR_BTN_W, GEAR_BTN_H, gearBg)
+    roundBox(dc, GEAR_BTN_X, GEAR_BTN_Y, GEAR_BTN_W, GEAR_BTN_H, 3, gearBg)
   var gearImg: pointer = nil
   if gearDown: gearImg = gSettingIconDisable
   elif gearHot: gearImg = gSettingIconHover
@@ -1268,7 +1508,7 @@ proc latencyBadge(dc: pointer, cx, cy, r: int, ms: float64) =
   ## Anti-aliased circular latency badge (GDI+ smoothing). Ring/text colour
   ## tracks the measured value.
   let col = latencyColor(ms)
-  if not aaCircle(dc, cx, cy, r, rgb(20, 26, 38), col, 2.0):
+  if not aaCircle(cx, cy, r, rgb(20, 26, 38), col, 2.0):
     # Fallback: plain GDI (aliased) if GDI+ is unavailable.
     var br = createSolidBrush(rgb(20, 26, 38))
     var old = selectObject(dc, br)
@@ -1296,7 +1536,7 @@ proc thinBar(dc: pointer, x, y, w, h: int, frac: float64, color: cuint) =
   if fw <= 0: return
   if fw < h:
     # Shorter than its own height: draw a perfect round dot.
-    if not aaCircle(dc, x + h div 2, y + h div 2, h div 2,
+    if not aaCircle(x + h div 2, y + h div 2, h div 2,
                     color, 0'u32):
       let br = createSolidBrush(color)
       let old = selectObject(dc, br)
@@ -1304,8 +1544,8 @@ proc thinBar(dc: pointer, x, y, w, h: int, frac: float64, color: cuint) =
       discard selectObject(dc, old)
       discard deleteObject(br)
   else:
-    # RoundRect's last two args are the corner ELLIPSE size (not a radius).
-    # Passing the full bar height makes both ends true semicircles.
+    # roundBox takes a radius and doubles it, so rad = h yields a corner
+    # ellipse equal to the bar height -> true semicircle caps.
     roundBox(dc, x, y, fw, h, h, color)
 
 proc renderDashboard(dc: pointer) =
@@ -1316,7 +1556,7 @@ proc renderDashboard(dc: pointer) =
   # --- speed test launcher: 52..140 ---
   card(dc, 22, 52, 426, 88, 6)
   text(dc, 40, 58, 240, 16, "SPEED TEST", gFontLabel, C_MUTED)
-  if gEng == nil or gEng[].cfg.speedtestEnabled:
+  if gEng == nil or gSpeedtestEnabled:
     uiButton(dc, BTN_DASH_X, BTN_DASH_Y, BTN_DASH_W, BTN_DASH_H,
              "RUN TEST", C_GREEN, UI_RUN)
     if gTestOk:
@@ -1344,7 +1584,8 @@ proc renderDashboard(dc: pointer) =
   text(dc, 56, 210, 160, 18, fmtSec(gDur), gFontRowVal, C_TEXT)
   line(dc, 232, 160, 232, 228, C_STROKE)
   text(dc, 246, 160, 80, 14, "ADAPTER", gFontTiny, C_DIM)
-  text(dc, 246, 174, 170, 18, gAdapter, gFontRowVal, C_TEXT)
+  text(dc, 246, 174, 170, 18, gAdapter, gFontRowVal,
+       (if gAdapterOk: C_TEXT else: C_RED))
   text(dc, 246, 196, 80, 14, "NETWORK", gFontTiny, C_DIM)
   text(dc, 246, 210, 170, 18,
        (if gNetworkName.len > 0: gNetworkName else: "Not connected"),
@@ -1376,7 +1617,7 @@ proc renderDashboard(dc: pointer) =
   let rows = @[
     ("Today", gTodayOn, gTodayOff, C_GREEN),
     ("Week", gWeekOn, gWeekOff, C_BLUE),
-    ("Month", gAllOn, gAllOff, C_PURPLE),
+    ("Month", gMonthOn, gMonthOff, C_PURPLE),
   ]
   for i, row in rows:
     let ry = 400 + i * 26
@@ -1438,6 +1679,31 @@ proc detailRow(dc: pointer, y: int, label, value: string) =
   text(dc, 40, y, 96, 18, label, gFontTiny, C_DIM)
   text(dc, 142, y, 288, 18, value, gFontRow, C_TEXT)
 
+proc backChip(dc: pointer; label: string) =
+  ## Back affordance: chevron + page title as one clickable cluster.
+  let hot = gUiHover == UI_BACK
+  let down = gUiPressed == UI_BACK
+  let fill: cuint =
+    if down: rgb(60, 72, 96)
+    elif hot: rgb(46, 58, 80)
+    else: 0'u32
+  if fill != 0'u32:
+    roundBox(dc, SET_HDR_X, SET_HDR_Y, SET_HDR_W, SET_HDR_H, 3, fill)
+  var img: pointer = nil
+  if down: img = gBackIconDisable
+  elif hot: img = gBackIconHover
+  else: img = gBackIconNormal
+  if img != nil and gGdiplusOk:
+    var gfx: pointer = nil
+    if gdipCreateFromHdc(dc, addr gfx) == 0 and gfx != nil:
+      discard gdipDrawImageI(gfx, img,
+        cast[cint](SET_HDR_ICON_X), cast[cint](SET_HDR_ICON_Y))
+      discard gdipDeleteGraphics(gfx)
+  text(dc, SET_HDR_TEXT_X, SET_HDR_Y, SET_HDR_TEXT_W, SET_HDR_H, label,
+       gFontValue, (if down: C_MUTED else: C_TEXT),
+       DT_LEFT or DT_VCENTER or DT_SINGLELINE or DT_NOPREFIX)
+
+
 proc renderSpeedScreen(dc: pointer) =
   # Same vertical rhythm as the dashboard:
   #   title = cardTop + 6, content = +12, last element = cardBottom - 12,
@@ -1449,7 +1715,7 @@ proc renderSpeedScreen(dc: pointer) =
   let accent = if failed: C_RED else: C_BLUE
 
   # header (outside cards)
-  text(dc, 22, 54, 240, 24, "SPEED TEST", gFontValue, C_TEXT)
+  backChip(dc, "SPEED TEST")
   if gTestRunning:
     pill(dc, 340, 56, 90, 22, "RUNNING", C_YELLOW, gFontRowVal)
   elif failed:
@@ -1492,12 +1758,16 @@ proc renderSpeedScreen(dc: pointer) =
   metricCard(dc, 168, "DOWNLOAD",
              (if gTestDownOk: fmtSpeed(gTestDown, testUnitMode())
               else: speedUnitPlaceholder(testUnitMode())),
-             (if gTestDownOk: "of target speed" else: "--"),
+             (if gSpeedTargetDown > 0: "target " &
+                fmtSize(uint64(gSpeedTargetDown), testUnitMode())
+              else: "--"),
              (if failed and not gTestDownOk: C_RED else: C_BLUE))
   metricCard(dc, 314, "UPLOAD",
              (if gTestUpOk: fmtSpeed(gTestUp, testUnitMode())
               else: speedUnitPlaceholder(testUnitMode())),
-             (if gTestUpOk: "of target speed" else: "--"),
+             (if gSpeedTargetUp > 0: "target " &
+                fmtSize(uint64(gSpeedTargetUp), testUnitMode())
+              else: "--"),
              (if failed and not gTestUpOk: C_RED else: C_PURPLE))
 
   # detailed numbers: 320..448 (4 rows at 24px pitch)
@@ -1523,8 +1793,6 @@ proc renderSpeedScreen(dc: pointer) =
   uiButton(dc, BTN_START_X, BTN_START_Y, BTN_START_W, BTN_START_H,
            (if gTestRunning: "CANCEL TEST" else: "START TEST"),
            (if gTestRunning: C_RED else: C_GREEN), UI_START)
-  uiButton(dc, BTN_BACK_X, BTN_BACK_Y, BTN_BACK_W, BTN_BACK_H,
-           "< BACK", C_MUTED, UI_BACK)
 
   # recent history: 508..612
   card(dc, 22, 508, 426, 104, 6)
@@ -1570,91 +1838,235 @@ proc switchState(dc: pointer, on: bool, x, y: int, accent: cuint) =
   let kx = if on: x + W - 14 else: x + 2
   circleFill(dc, kx + 6, y + 9, 6, if on: C_BG else: rgb(160, 168, 182))
 
-proc settingsDivider(dc: pointer, y: int, hot: bool) =
-  ## Flat row separator: no card background, just a hairline.
-  line(dc, BTN_SET_ROW1_X, y + BTN_SET_ROW_H - 1,
-       BTN_SET_ROW1_X + BTN_SET_ROW_W, y + BTN_SET_ROW_H - 1,
-       if hot: rgb(64, 76, 100) else: C_STROKE)
-
-proc settingsRow(dc: pointer, y: int, title, sub: string, on: bool, id: int) =
-  ## One compact settings toggle row: label + sublabel + switch, no card.
-  let hot = gUiHover == id or gUiPressed == id
+proc settingsRow(dc: pointer, i: int, on: bool) =
+  ## Toggle entry: title + wrapped description left, switch right.
+  let e = SET_ENTRIES[i]
+  let y = gSetRowY[i]
+  let h = gSetRowH[i]
+  let hot = gUiHover == e.id or gUiPressed == e.id
   if hot:
-    roundBox(dc, BTN_SET_ROW1_X, y, BTN_SET_ROW_W, BTN_SET_ROW_H, 4,
-             rgb(26, 32, 44))
-  text(dc, 40, y + 3, 300, 18, title, gFontRow, C_TEXT)
-  text(dc, 40, y + 22, 340, 14, sub, gFontRow, C_DIM)
-  switchState(dc, on, BTN_SET_ROW1_X + BTN_SET_ROW_W - 56,
-              y + (BTN_SET_ROW_H - 18) div 2, C_GREEN)
-  settingsDivider(dc, y, hot)
+    roundBox(dc, BTN_SET_ROW1_X, y, BTN_SET_ROW_W, h, 4, rgb(26, 32, 44))
+  text(dc, SET_TEXT_X, y + SET_PAD_TOP, setTextW(i), SET_TITLE_H, e.title,
+       gFontRow, C_TEXT)
+  text(dc, SET_TEXT_X, y + SET_PAD_TOP + SET_TITLE_H + SET_DESC_GAP,
+       setTextW(i), h - SET_PAD_TOP - SET_TITLE_H - SET_DESC_GAP, e.desc,
+       gFontDesc, C_DIM, DT_LEFT or DT_TOP or DT_WORDBREAK or DT_NOPREFIX)
+  switchState(dc, on, BTN_SET_ROW1_X + BTN_SET_ROW_W - 56, y + (h - 18) div 2,
+              C_GREEN)
 
 proc pillUnitMode(): int =
-  if gEng != nil: gEng[].cfg.speedPillUnit else: SPEED_UNIT_BYTES_1024
+  gPillUnitMode
 
 proc dashUnitMode(): int =
-  if gEng != nil: gEng[].cfg.dashboardSpeedUnit else: SPEED_UNIT_BITS
+  gDashUnitMode
 
 proc testUnitMode(): int =
-  if gEng != nil: gEng[].cfg.speedTestUnit else: SPEED_UNIT_BYTES_1024
+  gTestUnitMode
 
-proc settingsDropdown(dc: pointer, y: int, title, sub: string, value: string, id: int) =
-  ## Dropdown-style settings row: label + sublabel + value field with chevron.
-  ## Clicking the row cycles through options (handled in settingsMenuCommand).
-  let hot = gUiHover == id or gUiPressed == id
+proc adapterLabel(): string =
+  ## Label baris adapter: Auto mengikuti default route OS.
+  case gAdapterMode
+  of AdapterAll: "All adapters"
+  of AdapterPick:
+    if gAdapterPickName.len > 0: gAdapterPickName else: "Auto (fallback)"
+  else: "Auto (default route)"
+
+proc dropdownValue(id: int): string =
+  case id
+  of UI_SET_PILL_UNIT: speedUnitLabel(pillUnitMode())
+  of UI_SET_DASH_UNIT: speedUnitLabel(dashUnitMode())
+  of UI_SET_TEST_UNIT: speedUnitLabel(testUnitMode())
+  of UI_SET_ADAPTER: adapterLabel()
+  else: ""
+
+proc settingsDropdown(dc: pointer, i: int) =
+  ## Dropdown entry: title + wrapped description left, value field right.
+  ## Clicking the row opens the option list (see openDropdown / dropPanelRect).
+  let e = SET_ENTRIES[i]
+  let y = gSetRowY[i]
+  let h = gSetRowH[i]
+  let open = gDropId == e.id
+  let hot = gUiHover == e.id or gUiPressed == e.id or open
   if hot:
-    roundBox(dc, BTN_SET_ROW1_X, y, BTN_SET_ROW_W, BTN_SET_ROW_H, 4,
-             rgb(26, 32, 44))
-  text(dc, 40, y + 3, 260, 18, title, gFontRow, C_TEXT)
-  text(dc, 40, y + 22, 330, 14, sub, gFontRow, C_DIM)
+    roundBox(dc, BTN_SET_ROW1_X, y, BTN_SET_ROW_W, h, 4, rgb(26, 32, 44))
+  text(dc, SET_TEXT_X, y + SET_PAD_TOP, setTextW(i), SET_TITLE_H, e.title,
+       gFontRow, C_TEXT, DT_LEFT or DT_VCENTER or DT_SINGLELINE or
+       DT_NOPREFIX or DT_END_ELLIPSIS)
+  text(dc, SET_TEXT_X, y + SET_PAD_TOP + SET_TITLE_H + SET_DESC_GAP,
+       setTextW(i), h - SET_PAD_TOP - SET_TITLE_H - SET_DESC_GAP, e.desc,
+       gFontDesc, C_DIM, DT_LEFT or DT_TOP or DT_WORDBREAK or DT_NOPREFIX)
 
-  # Dropdown field on the right side
+  # Dropdown field on the right, vertically centred in the entry
   let fieldX = BTN_SET_ROW1_X + BTN_SET_ROW_W - 160
   let fieldW = 140
   let fieldH = 26
-  let fieldY = y + (BTN_SET_ROW_H - fieldH) div 2
-
-  # Field background
-  roundBox(dc, fieldX, fieldY, fieldW, fieldH, 8,
+  let fieldY = y + (h - fieldH) div 2
+  roundBox(dc, fieldX, fieldY, fieldW, fieldH, 3,
            if hot: rgb(38, 47, 65) else: rgb(22, 28, 41))
-  roundBorder(dc, fieldX, fieldY, fieldW, fieldH, 8,
+  roundBorder(dc, fieldX, fieldY, fieldW, fieldH, 3,
               if hot: C_GREEN else: C_STROKE)
+  text(dc, fieldX + 10, fieldY, fieldW - 36, fieldH, dropdownValue(e.id),
+       gFontRow, C_TEXT, DT_SINGLELINE or DT_VCENTER or DT_NOPREFIX or
+       DT_END_ELLIPSIS)
+  # Chevron icon (down.png derived): press / hot / idle
+  var arrow: pointer = nil
+  if gUiPressed == e.id: arrow = gDownIconPress
+  elif hot: arrow = gDownIconHover
+  else: arrow = gDownIconNormal
+  if arrow != nil and gGdiplusOk:
+    var gfx: pointer = nil
+    if gdipCreateFromHdc(dc, addr gfx) == 0 and gfx != nil:
+      discard gdipDrawImageI(gfx, arrow,
+        cast[cint](fieldX + fieldW - 24), cast[cint](fieldY + 5))
+      discard gdipDeleteGraphics(gfx)
 
-  # Value text (left-aligned inside field)
-  text(dc, fieldX + 10, fieldY, fieldW - 30, fieldH, value, gFontRow, C_TEXT,
-       DT_SINGLELINE or DT_VCENTER or DT_NOPREFIX)
+# --- dropdown list (settings rows with options) ----------------------------
+const
+  DROP_ITEM_H = 28
+  DROP_PAD = 5
+  DROP_W = 260
 
-  # Chevron
-  text(dc, fieldX + fieldW - 22, fieldY, 18, fieldH, "▼", gFontRow, C_GREEN,
-       DT_CENTER or DT_VCENTER or DT_SINGLELINE or DT_NOPREFIX)
+proc settingsRowY(id: int): int =
+  ## Top edge of the entry that owns this id (0 when unknown).
+  let i = setRowIndex(id)
+  if i < 0: 0 else: gSetRowY[i]
 
-  settingsDivider(dc, y, hot)
+proc settingsRowH(id: int): int =
+  let i = setRowIndex(id)
+  if i < 0: 0 else: gSetRowH[i]
+
+proc onSettingsRow(id, x, y: int): bool =
+  let i = setRowIndex(id)
+  if i < 0: return false
+  x >= BTN_SET_ROW1_X and x < BTN_SET_ROW1_X + BTN_SET_ROW_W and
+    y >= gSetRowY[i] and y < gSetRowY[i] + gSetRowH[i]
+
+proc dropPanelRect(): tuple[x, y, w, h: int] =
+  ## Panel list di-align ke tepi kanan baris pemiliknya. Kalau tidak ada ruang
+  ## di bawah (baris terakhir menabrak tombol BACK), panel dibuka ke atas.
+  ensureSettingsLayout()
+  let y0 = settingsRowY(gDropId)
+  let yh = settingsRowH(gDropId)
+  let h = gDropItems.len * DROP_ITEM_H + 2 * DROP_PAD
+  let x = BTN_SET_ROW1_X + BTN_SET_ROW_W - DROP_W
+  let below = gSetBackY - 8 - (y0 + yh + 2)
+  let y = if h <= below: y0 + yh + 2 else: max(48, y0 - 4 - h)
+  (x, y, DROP_W, h)
+
+proc dropItemAt(x, y: int): int =
+  if gDropId == 0: return -1
+  let r = dropPanelRect()
+  if x < r.x or x >= r.x + r.w or y < r.y or y >= r.y + r.h: return -1
+  let i = (y - r.y - DROP_PAD) div DROP_ITEM_H
+  if i >= 0 and i < gDropItems.len: i else: -1
+
+proc closeDropdown() =
+  if gDropId == 0: return
+  gDropId = 0
+  gDropHover = -1
+  gDropPressed = -1
+  gDropItems = @[]
+  gDropLuids = @[]
+
+proc currentDropIndex(): int =
+  ## Indeks opsi yang sedang berlaku, untuk dot penanda.
+  case gDropId
+  of UI_SET_PILL_UNIT: pillUnitMode()
+  of UI_SET_DASH_UNIT: dashUnitMode()
+  of UI_SET_TEST_UNIT: testUnitMode()
+  of UI_SET_ADAPTER:
+    if gAdapterMode == AdapterAuto: 0
+    elif gAdapterMode == AdapterAll: 1
+    else:
+      var idx = -1
+      for i, l in gDropLuids:
+        if i >= 2 and l == gAdapterPickLuid: idx = i
+      idx
+  else: -1
+
+proc openDropdown(id: int) =
+  ## Buka daftar opsi. Daftar dibangun sekali di sini (bukan saat repaint),
+  ## jadi tabel adapter tidak dibaca ulang tiap kali panel digambar.
+  if gDropId == id:
+    closeDropdown()
+    return
+  closeDropdown()
+  gDropId = id
+  if id == UI_SET_ADAPTER:
+    gDropItems = @["Auto (default route)", "All adapters"]
+    gDropLuids = @[0'u64, 0'u64]
+    gAdapterList = traffic.listAdapters()
+    for a in gAdapterList:
+      gDropItems.add(a.name)
+      gDropLuids.add(a.luid)
+  else:
+    gDropItems = @[speedUnitLabel(SPEED_UNIT_BITS),
+                   speedUnitLabel(SPEED_UNIT_BYTES_1024),
+                   speedUnitLabel(SPEED_UNIT_BYTES_1000)]
+  gDropHover = -1
+  gDropPressed = -1
+
+proc applyDropdown(i: int) =
+  if i < 0 or i >= gDropItems.len or gEng == nil: return
+  case gDropId
+  of UI_SET_PILL_UNIT:
+    gPillUnitMode = gEng[].setSpeedPillUnit(i)
+  of UI_SET_DASH_UNIT:
+    gDashUnitMode = gEng[].setDashboardUnit(i)
+  of UI_SET_TEST_UNIT:
+    gTestUnitMode = gEng[].setTestUnit(i)
+  of UI_SET_ADAPTER:
+    # Opsi 0 = Auto, 1 = All, sisanya adapter tertentu (LUID tersimpan).
+    var mode = AdapterAuto
+    var name = ""
+    var luid = 0'u64
+    if i == 1:
+      mode = AdapterAll
+    elif i >= 2:
+      mode = AdapterPick
+      name = gDropItems[i]
+      luid = gDropLuids[i]
+    gEng[].setAdapterSelection(mode, name, luid)
+    gAdapterMode = mode
+    gAdapterPickName = if mode == AdapterPick: name else: ""
+    gAdapterPickLuid = luid
+  else:
+    discard
+  closeDropdown()
+
+proc renderDropPanel(dc: pointer) =
+  if gDropId == 0 or gDropItems.len == 0: return
+  let r = dropPanelRect()
+  roundBox(dc, r.x, r.y, r.w, r.h, 6, rgb(16, 21, 31))
+  roundBorder(dc, r.x, r.y, r.w, r.h, 6, C_STROKE)
+  let cur = currentDropIndex()
+  for i, label in gDropItems:
+    let iy = r.y + DROP_PAD + i * DROP_ITEM_H
+    if gDropPressed == i or gDropHover == i:
+      roundBox(dc, r.x + 3, iy + 1, r.w - 6, DROP_ITEM_H - 2, 4,
+               if gDropPressed == i: rgb(40, 52, 72) else: rgb(26, 33, 46))
+    if i == cur:
+      circleFill(dc, r.x + 14, iy + DROP_ITEM_H div 2, 3, C_GREEN)
+    text(dc, r.x + 26, iy, r.w - 34, DROP_ITEM_H, label, gFontRow,
+         if i == cur: C_TEXT else: C_MUTED,
+         DT_LEFT or DT_VCENTER or DT_SINGLELINE or DT_NOPREFIX or DT_END_ELLIPSIS)
 
 proc renderSettingsScreen(dc: pointer) =
-  # header (outside cards, same rhythm as SPEED TEST)
-  text(dc, 22, 54, 240, 24, "SETTINGS", gFontValue, C_TEXT)
+  # header: back chevron fused with the title
+  backChip(dc, "SETTINGS")
 
-  let autoOn = isAutostartOn()
-  let pillOn = if gEng != nil: gEng[].cfg.showSpeedPill else: true
+  ensureSettingsLayout()
+  for i in 0 ..< SET_ENTRIES.len:
+    case SET_ENTRIES[i].kind
+    of skToggle:
+      var on = gShowSpeedPill
+      if SET_ENTRIES[i].id == UI_SET_AUTORUN: on = isAutostartOn()
+      settingsRow(dc, i, on)
+    of skDropdown:
+      settingsDropdown(dc, i)
 
-  settingsRow(dc, BTN_SET_ROW1_Y, "Start with Windows (as tray)",
-              "Launch NetEye hidden in the tray when you sign in.",
-              autoOn, UI_SET_AUTORUN)
-  settingsRow(dc, BTN_SET_ROW2_Y, "Speed indicator on taskbar",
-              "Live download / upload speeds beside the tray clock.",
-              pillOn, UI_SET_SPEEDPILL)
-  settingsDropdown(dc, BTN_SET_ROW3_Y, "Taskbar speed unit",
-                   "Click to cycle the speed pill display unit.",
-                   speedUnitLabel(pillUnitMode()), UI_SET_PILL_UNIT)
-  settingsDropdown(dc, BTN_SET_ROW4_Y, "Dashboard speed unit",
-                   "Traffic, history and dashboard output.",
-                   speedUnitLabel(dashUnitMode()), UI_SET_DASH_UNIT)
-  settingsDropdown(dc, BTN_SET_ROW5_Y, "Speed test result unit",
-                   "Numbers shown on the speed test screen.",
-                   speedUnitLabel(testUnitMode()), UI_SET_TEST_UNIT)
-
-  # actions
-  uiButton(dc, BTN_SET_BACK_X, BTN_SET_BACK_Y, BTN_SET_BACK_W, BTN_SET_BACK_H,
-           "< BACK", C_MUTED, UI_BACK)
+  # open option list last: it must cover the rows
+  renderDropPanel(dc)
 
 # ---------------------------------------------------------------------------
 # Frame dispatch
@@ -1683,18 +2095,29 @@ proc drawNIcon(): pointer =
   let colorBmp = createCompatibleBitmap(screenDc, S, S)
   let maskBmp = createBitmap(S, S, 1, 1, nil)
   let mdc = createCompatibleDC(screenDc)
+  if colorBmp == nil or maskBmp == nil or mdc == nil:
+    if colorBmp != nil: discard deleteObject(colorBmp)
+    if maskBmp != nil: discard deleteObject(maskBmp)
+    if mdc != nil: discard deleteDC(mdc)
+    discard releaseDC(nil, screenDc)
+    return nil
   let old = selectObject(mdc, colorBmp)
   rectFill(mdc, 0, 0, S, S, C_BG)
   roundBox(mdc, 1, 1, S - 2, S - 2, 8, C_GREEN)
   text(mdc, 1, 1, S - 2, S - 2, "N", gFontValue, C_BG,
        DT_CENTER or DT_VCENTER or DT_SINGLELINE or DT_NOPREFIX)
   discard selectObject(mdc, old)
-  discard deleteObject(mdc)
+  discard deleteDC(mdc)
   let mdc2 = createCompatibleDC(screenDc)
+  if mdc2 == nil:
+    discard deleteObject(colorBmp)
+    discard deleteObject(maskBmp)
+    discard releaseDC(nil, screenDc)
+    return nil
   let old2 = selectObject(mdc2, maskBmp)
   rectFill(mdc2, 0, 0, S, S, 0'u32)  # opaque mask
   discard selectObject(mdc2, old2)
-  discard deleteObject(mdc2)
+  discard deleteDC(mdc2)
   discard releaseDC(nil, screenDc)
 
   var ii: IconInfo
@@ -1704,10 +2127,10 @@ proc drawNIcon(): pointer =
   ii.hbmMask = maskBmp
   ii.hbmColor = colorBmp
   let icon = createIconIndirect(addr ii)
-  if icon == nil:
-    discard deleteObject(colorBmp)
-    discard deleteObject(maskBmp)
-    return nil
+  # CreateIconIndirect copies both bitmaps, so ours are never needed again -
+  # on success as well as on failure.
+  discard deleteObject(colorBmp)
+  discard deleteObject(maskBmp)
   icon
 
 proc loadIconFromResource(px: int): pointer =
@@ -1772,8 +2195,9 @@ proc addTrayIcon(hwnd: pointer) =
   let tip = toWide("NetEye - Internet Monitor")
   for i in 0 ..< min(tip.len - 1, 128):
     gTray.szTip[i] = tip[i]
-  discard shellNotifyIconW(NIM_ADD, addr gTray)
-  gTrayActive = true
+  # Only mark the tray icon as live when the shell actually added it;
+  # otherwise exitTray would try to delete an icon that was never added.
+  gTrayActive = shellNotifyIconW(NIM_ADD, addr gTray) != 0
 
 proc removeTrayIcon() =
   if not gTrayActive:
@@ -1837,43 +2261,76 @@ proc showTrayMenu(hwnd: pointer) =
 
 proc createSpeedPill(inst: pointer)   # forward: defined further below
 
-## Resolve the directory of the currently running .exe via GetModuleFileNameW.
+## Full path of the currently running .exe via GetModuleFileNameW.
 ## Used for the autostart registration (so a moved executable is always
 ## registered from its current location). Runtime data no longer lives here -
 ## it is under %LOCALAPPDATA%\NetEye (see resources.nim).
-proc getExeDir(): string =
-  var buf: array[260, uint16]
+proc getExePath(): string =
+  var buf: array[1024, uint16]
   let n = getModuleFileNameW(getModuleHandleW(nil), addr buf[0], cuint(len(buf)))
   if n == 0: return ""
-  var full: string = ""
-  for i in 0 ..< int(n):
-    full.add(char(buf[i]))
-  # Cari pemisah path terakhir secara manual.
-  var lastSep = -1
-  for i in countdown(full.high, 0):
-    if full[i] == '\\':
-      lastSep = i
-      break
-  if lastSep < 0: return ""
-  return full[0 ..< lastSep]
+  wideToUtf8(cast[ptr uint16](addr buf[0]), int(n))
+
+proc normalizeExePath(p: string): string =
+  ## Comparison key for exe paths: lower case, '/' -> '\', collapse doubled
+  ## separators, strip any trailing backslash. Lets us recognize "the same"
+  ## registration even if quoting or slashes differ.
+  var s = p.strip().toLowerAscii().replace('/', '\\')
+  while "\\\\" in s: s = s.replace("\\\\", "\\")
+  while s.len > 3 and s.endsWith("\\"): s = s[0 ..< s.len - 1]
+  s
 
 proc autostartName(): seq[uint16] = toWide("NetEye")
 
-proc isAutostartOn(): bool =
+proc autostartCommand(): string =
+  ## The command line registered in HKCU\...\Run. The --tray flag starts the
+  ## app hidden in the tray, which is what the settings row promises.
+  let exe = getExePath()
+  if exe == "": return ""
+  "\"" & exe & "\" --tray"
+
+proc autostartRegisteredPath(): string =
+  ## The program part of the registered Run-key command (unquoted), or ""
+  ## when the value is missing or unreadable.
   var key: pointer = nil
   let sub = toWide("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
   var name = autostartName()
   if regOpenKeyExW(cast[pointer](uint(HKEY_CURRENT_USER)),
                    cast[ptr uint16](addr sub[0]), 0'u32,
                    cuint(KEY_READ), addr key) != 0:
-    return false
-  # Query with zero size first: success (or MORE_DATA) = the value exists.
+    return ""
+  defer: discard regCloseKey(key)
   var typ: cuint = 0
   var sz: cuint = 0
-  let rc = regQueryValueExW(key, cast[ptr uint16](addr name[0]), nil,
-                            addr typ, nil, addr sz)
-  discard regCloseKey(key)
-  rc == 0
+  if regQueryValueExW(key, cast[ptr uint16](addr name[0]), nil,
+                      addr typ, nil, addr sz) != 0:
+    return ""
+  if typ != 1'u32:  # REG_SZ
+    return ""
+  if sz == 0: return ""
+  var buf = newSeq[uint16](int(sz) div 2 + 1)
+  var sz2 = sz
+  if regQueryValueExW(key, cast[ptr uint16](addr name[0]), nil,
+                      addr typ, cast[ptr uint8](addr buf[0]), addr sz2) != 0:
+    return ""
+  let s = wideToUtf8(cast[ptr uint16](addr buf[0]), int(sz2) div 2).strip()
+  if s.startsWith("\""):
+    let endq = s.find('"', 1)
+    if endq > 1: return s[1 ..< endq]
+    return s[1 .. ^1]
+  let sp = s.find(' ')
+  if sp < 0: return s
+  s[0 ..< sp]
+
+proc isAutostartOn(): bool =
+  ## True only when the Run key holds a command line whose program part is
+  ## THIS executable (normalized, case-insensitive comparison). A stale entry
+  ## pointing at an old location reports false instead of lying.
+  let registered = autostartRegisteredPath()
+  if registered.len == 0: return false
+  let current = getExePath()
+  if current.len == 0: return false
+  normalizeExePath(registered) == normalizeExePath(current)
 
 proc setAutostart(on: bool) =
   var key: pointer = nil
@@ -1884,10 +2341,10 @@ proc setAutostart(on: bool) =
     # Resolve the .exe path at registration time so a moved executable is
     # always registered from its current location. Validate the file exists
     # before writing to the Run key so we never register a missing target.
-    let exeDir = getExeDir()
-    if exeDir == "" or not fileExists(exeDir / "NetEye.exe"):
+    let exe = getExePath()
+    if exe == "" or not fileExists(exe):
       return
-    let cmd = "\"" & exeDir / "NetEye.exe" & "\""
+    let cmd = autostartCommand()
     let w = toWide(cmd)
     let rcCreate = regCreateKeyExW(cast[pointer](uint(HKEY_CURRENT_USER)),
                        cast[ptr uint16](addr sub[0]), 0'u32, nil,
@@ -1910,22 +2367,18 @@ proc setAutostart(on: bool) =
 
 proc settingsMenuCommand(hwnd: pointer, cmd: cuint) =
   ## Toggle handler for the settings SCREEN rows (IDs = UI_SET_*).
+  ## Every cfg row goes through the engine setters, so the mutation happens
+  ## under cfgLock and persistence stays on the injected cfgSaver. The GUI
+  ## keeps its render copy in sync so the next paint shows the new value.
   if gEng == nil: return
   case cmd
   of UI_SET_AUTORUN:
-    let on = not isAutostartOn()
-    setAutostart(on)
-    try:
-      saveConfig(configPath(), gEng[].cfg)
-    except CatchableError:
-      discard
+    # Registry-only state: re-push cfg so any unrelated pending value is saved.
+    setAutostart(not isAutostartOn())
+    gEng[].persistCfg()
   of UI_SET_SPEEDPILL:
-    gEng[].cfg.showSpeedPill = not gEng[].cfg.showSpeedPill
-    try:
-      saveConfig(configPath(), gEng[].cfg)
-    except CatchableError:
-      discard
-    if gEng[].cfg.showSpeedPill:
+    gShowSpeedPill = gEng[].setShowSpeedPill(not gShowSpeedPill)
+    if gShowSpeedPill:
       if gSpeedHwnd == nil:
         createSpeedPill(getModuleHandleW(nil))
       else:
@@ -1933,24 +2386,44 @@ proc settingsMenuCommand(hwnd: pointer, cmd: cuint) =
     else:
       if gSpeedHwnd != nil:
         discard showWindow(gSpeedHwnd, SW_HIDE)
+  of UI_SET_SPEEDTEST:
+    # Worker thread selalu hidup; flag ini yang mengatur UI dan apakah
+    # permintaan tes dikonsumsi. Mematikan saat ada tes berjalan
+    # membatalkannya supaya tidak ada tes "tak terlihat" di latar.
+    gSpeedtestEnabled = gEng[].setSpeedtestEnabled(not gSpeedtestEnabled)
+    if not gSpeedtestEnabled:
+      gTestRunning = false
   of UI_SET_PILL_UNIT:
-    gEng[].cfg.speedPillUnit = (gEng[].cfg.speedPillUnit + 1) mod 3
-    try:
-      saveConfig(configPath(), gEng[].cfg)
-    except CatchableError:
-      discard
+    gPillUnitMode = gEng[].cycleSpeedPillUnit()
   of UI_SET_DASH_UNIT:
-    gEng[].cfg.dashboardSpeedUnit = (gEng[].cfg.dashboardSpeedUnit + 1) mod 3
-    try:
-      saveConfig(configPath(), gEng[].cfg)
-    except CatchableError:
-      discard
+    gDashUnitMode = gEng[].cycleDashboardUnit()
   of UI_SET_TEST_UNIT:
-    gEng[].cfg.speedTestUnit = (gEng[].cfg.speedTestUnit + 1) mod 3
-    try:
-      saveConfig(configPath(), gEng[].cfg)
-    except CatchableError:
-      discard
+    gTestUnitMode = gEng[].cycleTestUnit()
+  of UI_SET_ADAPTER:
+    # Siklus: Auto (default route) -> All adapters -> tiap adapter -> Auto.
+    gAdapterList = traffic.listAdapters()
+    var nextMode = AdapterAuto
+    var nextName = ""
+    var nextLuid = 0'u64
+    if gAdapterMode == AdapterAuto and gAdapterList.len > 0:
+      nextMode = AdapterAll
+    elif gAdapterMode == AdapterAll and gAdapterList.len > 0:
+      nextMode = AdapterPick
+      nextName = gAdapterList[0].name
+      nextLuid = gAdapterList[0].luid
+    elif gAdapterMode == AdapterPick:
+      var idx = -1
+      for i, a in gAdapterList:
+        if a.luid == gAdapterPickLuid: idx = i
+      if idx >= 0 and idx + 1 < gAdapterList.len:
+        nextMode = AdapterPick
+        nextName = gAdapterList[idx + 1].name
+        nextLuid = gAdapterList[idx + 1].luid
+      # habis / adapter hilang: kembali ke Auto
+    gEng[].setAdapterSelection(nextMode, nextName, nextLuid)
+    gAdapterMode = nextMode
+    gAdapterPickName = nextName
+    gAdapterPickLuid = nextLuid
   else:
     discard
 
@@ -2055,8 +2528,16 @@ proc speedWndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.}
     let cw = max(1, cr.right - cr.left)
     let ch = max(1, cr.bottom - cr.top)
     let dc = beginPaint(hwnd, addr ps)
+    if dc == nil:
+      discard endPaint(hwnd, addr ps)
+      return 0
     let mem = createCompatibleDC(dc)
-    let bmp = createCompatibleBitmap(dc, cw, ch)
+    let bmp = if mem != nil: createCompatibleBitmap(dc, cw, ch) else: nil
+    if mem == nil or bmp == nil:
+      if bmp != nil: discard deleteObject(bmp)
+      if mem != nil: discard deleteDC(mem)
+      discard endPaint(hwnd, addr ps)
+      return 0
     let oldBmp = selectObject(mem, bmp)
     beginPaintGfx(mem)
     renderSpeedPill(mem, cw, ch)
@@ -2064,7 +2545,7 @@ proc speedWndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.}
     discard bitBlt(dc, 0, 0, cw, ch, mem, 0, 0, cuint(SRCCOPY))
     discard selectObject(mem, oldBmp)
     discard deleteObject(bmp)
-    discard deleteObject(mem)
+    discard deleteDC(mem)
     discard endPaint(hwnd, addr ps)
     return 0
   of WM_ERASEBKGND:
@@ -2119,27 +2600,35 @@ proc positionSpeedPill() =
 
 proc saveWindowPos(hwnd: pointer) =
   ## Remember the last client-placed position (written on every exit path).
-  var r: RectStruct
-  if getWindowRect(hwnd, addr r) == 0: return
-  let x = max(0, r.left)
-  let y = max(0, r.top)
-  writeFile(windowPosPath(), $x & "," & $y)
+  ## Never raises: a read-only/locked pos file must not take the app down.
+  try:
+    var r: RectStruct
+    if getWindowRect(hwnd, addr r) == 0: return
+    # Screen coordinates, negative values allowed (secondary monitor).
+    atomicWriteFile(windowPosPath(), $r.left & "," & $r.top)
+  except CatchableError:
+    discard
 
 proc loadWindowPos(): tuple[x, y: int, ok: bool] =
-  ## Read the saved position; reject it when the screen no longer fits it
-  ## (resolution / monitor changed) so the window never opens off-screen.
+  ## Read the saved position; reject it when the virtual screen no longer fits
+  ## it (resolution / monitor removed) so the window never opens off-screen.
   result = (0, 0, false)
   let path = windowPosPath()
   if not fileExists(path): return
-  let parts = readFile(path).strip().split(',')
+  let raw = try: readFile(path) except CatchableError: return
+  let parts = raw.strip().split(',')
   if parts.len != 2: return
   let x = try: parseInt(parts[0].strip()) except CatchableError: return
   let y = try: parseInt(parts[1].strip()) except CatchableError: return
-  if x < 0 or y < 0: return
-  let sw = getSystemMetrics(SM_CXSCREEN)
-  let sh = getSystemMetrics(SM_CYSCREEN)
-  # Require the title band + a usable strip to remain visible.
-  if x + 120 > sw or y + 60 > sh: return
+  # Coordinates may be negative on a monitor left of / above the primary one,
+  # so validate against the whole virtual screen instead of rejecting x < 0.
+  let vx = getSystemMetrics(SM_XVIRTUALSCREEN)
+  let vy = getSystemMetrics(SM_YVIRTUALSCREEN)
+  let vw = getSystemMetrics(SM_CXVIRTUALSCREEN)
+  let vh = getSystemMetrics(SM_CYVIRTUALSCREEN)
+  # Require the title band + a usable strip to overlap the virtual screen.
+  if x + 120 < vx or y + 60 < vy: return
+  if x >= vx + vw or y >= vy + vh: return
   result = (x, y, true)
 
 proc reassertPillTop()
@@ -2154,9 +2643,14 @@ proc createSpeedPill(inst: pointer) =
   wc.lpfnWndProc = cast[pointer](speedWndProc)
   wc.hInstance = inst
   wc.hCursor = loadCursorW(nil, cast[pointer](uint(IDC_ARROW)))
-  wc.hbrBackground = createSolidBrush(gTaskbarColor)
+  let clsBrush = createSolidBrush(gTaskbarColor)
+  wc.hbrBackground = clsBrush
   wc.lpszClassName = cast[ptr uint16](addr clsName[0])
-  discard registerClassExW(addr wc)
+  # The class stays registered for the process lifetime (Explorer restarts
+  # re-create only the window). A second RegisterClassExW fails, and the class
+  # then still owns its first brush, so drop the fresh one.
+  if registerClassExW(addr wc) == 0:
+    discard deleteObject(clsBrush)
   # Standalone topmost overlay, OWNED by the taskbar (GWLP_HWNDPARENT). The
   # owner link is the structural z-order contract (an owned window is always
   # kept above its owner); it is set ONCE here and after an Explorer restart,
@@ -2373,7 +2867,19 @@ proc zorderHookThread() {.thread.} =
   # so stop() can always deliver its WM_QUIT (never dropped).
   var msg: MsgStruct
   discard peekMessageW(addr msg, nil, 0, 0, 0)
+  # Publish the id and the orphan verdict atomically w.r.t. stopZorderHook.
+  # If stop() already gave up waiting (we scheduled too late), exit WITHOUT
+  # entering GetMessage — no WM_QUIT will ever arrive in that case.
+  var orphaned = false
+  acquire(gZorderHookLock)
   gZorderHookThreadId = getCurrentThreadId()
+  orphaned = not gZorderHookRun
+  release(gZorderHookLock)
+  if orphaned:
+    acquire(gZorderHookLock)
+    gZorderHookThreadId = 0
+    release(gZorderHookLock)
+    return
   gZorderHookReorder = setWinEventHook(cuint(EVENT_OBJECT_REORDER),
       cuint(EVENT_OBJECT_REORDER), nil, cast[pointer](zorderCallback),
       0, 0, cuint(WINEVENT_OUTOFCONTEXT or WINEVENT_SKIPOWNPROCESS))
@@ -2389,20 +2895,47 @@ proc zorderHookThread() {.thread.} =
     discard unhookWinEvent(gZorderHookForeground)
   gZorderHookReorder = nil
   gZorderHookForeground = nil
+  acquire(gZorderHookLock)
   gZorderHookThreadId = 0
+  release(gZorderHookLock)
+
+proc ensureZorderHookLock() =
+  if not gZorderHookLockReady:
+    initLock(gZorderHookLock)
+    gZorderHookLockReady = true
 
 proc startZorderHook(notifyHwnd: pointer) =
+  ensureZorderHookLock()
   gZorderNotifyHwnd = notifyHwnd
+  acquire(gZorderHookLock)
   if not gZorderHookRun:
     gZorderHookRun = true
     createThread(gZorderHookThread, zorderHookThread)
+  release(gZorderHookLock)
 
 proc stopZorderHook() =
+  ensureZorderHookLock()
+  var haveThread = false
+  acquire(gZorderHookLock)
   if gZorderHookRun:
     gZorderHookRun = false
-    if gZorderHookThreadId != 0:
-      discard postThreadMessageW(gZorderHookThreadId, cuint(WM_QUIT), 0'u, 0)
-    joinThread(gZorderHookThread)
+    haveThread = true
+  release(gZorderHookLock)
+  if haveThread:
+    # Bounded wait for the hook thread to publish its id (queue forced +
+    # id stored). If it never publishes (thread never got scheduled), give
+    # up instead of blocking shutdown forever — the thread's orphan check
+    # makes it exit on its own without entering GetMessage.
+    var id: cuint = 0
+    for _ in 0 ..< 400:           # 400 * 5ms = 2000ms cap
+      acquire(gZorderHookLock)
+      id = gZorderHookThreadId
+      release(gZorderHookLock)
+      if id != 0: break
+      sleep(5)
+    if id != 0:
+      discard postThreadMessageW(id, cuint(WM_QUIT), 0'u, 0)
+      joinThread(gZorderHookThread)
   gZorderNotifyHwnd = nil
 
 proc refreshSpeedPill() =
@@ -2425,6 +2958,27 @@ proc destroySpeedPill() =
     gLastUpTxt = ""
     gPillOwnerSet = false
 
+var gThemeRefreshTs: float64 = 0.0
+
+proc refreshTaskbarTheme() =
+  ## The Windows theme / taskbar colour changed while we run. Both the
+  ## light-dark verdict (text colour) and the sampled taskbar colour (painted
+  ## background) are cached at pill creation, and the colour is ALSO the
+  ## layered colour key, so a partial refresh would leave an opaque box or
+  ## unreadable text until a shell restart. Rebuilding the pill through the
+  ## same path used after an Explorer restart re-samples theme + colour,
+  ## re-applies the colour key, re-links the owner and re-positions it.
+  let now = epochTime()
+  if now - gThemeRefreshTs < 0.25:
+    return                      # personalization changes arrive in bursts
+  gThemeRefreshTs = now
+  findTaskbarParts()            # fresh theme verdict + taskbar colour
+  if gSpeedHwnd == nil or not gShowSpeedPill:
+    return                      # nothing to repaint (hidden pill / no bar)
+  destroySpeedPill()
+  if gTaskbarHwnd != nil and isWindow(gTaskbarHwnd) != 0:
+    createSpeedPill(getModuleHandleW(nil))
+
 # ---------------------------------------------------------------------------
 # Window procedure
 # ---------------------------------------------------------------------------
@@ -2434,26 +2988,6 @@ proc makeFontFace(sizeH, weight, quality: cint, faceName: string): pointer =
               OUT_TT_PRECIS.cuint, CLIP_DEFAULT_PRECIS.cuint,
               cuint(quality), (FF_SWISS or DEFAULT_PITCH).cuint,
               cast[ptr uint16](addr face[0]))
-
-proc fontInstalled(name: string): bool =
-  ## Ask GDI what face it actually substituted. If the requested face is not
-  ## installed, GetTextFaceW returns a fallback (e.g. "Microsoft Sans Serif").
-  let dc = getDC(nil)
-  if dc == nil: return false
-  defer: discard releaseDC(nil, dc)
-  let probe = makeFontFace(-12, FW_NORMAL, CLEARTYPE_QUALITY, name)
-  if probe == nil: return false
-  defer: discard deleteObject(probe)
-  let old = selectObject(dc, probe)
-  defer: discard selectObject(dc, old)
-  var buf: array[128, uint16]
-  let n = getTextFaceW(dc, cint(buf.len), cast[ptr uint16](addr buf[0]))
-  if n <= 0: return false
-  var got = ""
-  for i in 0 ..< min(int(n), buf.len - 1):
-    if buf[i] == 0: break
-    got.add(char(buf[i]))
-  got == name
 
 proc makeFonts() =
   # Single family for the whole UI. Lato (open source, embedded) is used
@@ -2466,6 +3000,7 @@ proc makeFonts() =
   gFontValue  = f(-16, FW_SEMIBOLD)
   gFontRow    = f(-12, FW_NORMAL)
   gFontRowVal = f(-12, FW_SEMIBOLD)
+  gFontDesc   = f(-11, FW_NORMAL)   # settings descriptions: 1 pt smaller
   gFontLabel  = f(-10, FW_SEMIBOLD)
   gFontTiny   = f(-9,  FW_NORMAL)
   gFontTraffic = f(-11, FW_SEMIBOLD)
@@ -2474,11 +3009,28 @@ proc makeFonts() =
   gFontSpeed = makeFontFace(-12, FW_SEMIBOLD, ANTIALIASED_QUALITY, face)
   gFontSpeedArrow = makeFontFace(-14, FW_BOLD, ANTIALIASED_QUALITY, face)
 
+proc freeFonts() =
+  ## Release every UI font. Called once from WM_DESTROY; the process paints
+  ## nothing afterwards.
+  for f in [gFontValue, gFontRow, gFontRowVal, gFontDesc, gFontLabel,
+            gFontTiny, gFontTraffic, gFontSpeed, gFontSpeedArrow]:
+    if f != nil:
+      discard deleteObject(f)
+  gFontValue = nil
+  gFontRow = nil
+  gFontRowVal = nil
+  gFontDesc = nil
+  gFontLabel = nil
+  gFontTiny = nil
+  gFontTraffic = nil
+  gFontSpeed = nil
+  gFontSpeedArrow = nil
+
 proc wndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.} =
   case msg
   of WM_CREATE:
-    gBgBrush = createSolidBrush(C_BG)
     makeFonts()
+    gSetLayoutDone = false   # fonts changed: re-measure the settings entries
     return 0
   of WM_CLOSE:
     # Alt+F4 / system close: persist position before the window is gone.
@@ -2530,7 +3082,20 @@ proc wndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.} =
   of WM_MOUSEMOVE:
     let p = mouseClient(lp)
     var changed = false
-    if p.y >= 0 and p.y < TITLE_H:
+    if gDropId != 0:
+      # Daftar terbuka: sorot item di bawah kursor, baris pemilik tetap
+      # tersorot, dan tombol lain tidak ikut hot di bawah panel.
+      let di = dropItemAt(p.x, p.y)
+      if di != gDropHover:
+        gDropHover = di
+        changed = true
+      let hov = if onSettingsRow(gDropId, p.x, p.y): gDropId else: UI_NONE
+      if hov != gUiHover:
+        gUiHover = hov
+        changed = true
+      if gTitleHover != 0:
+        gTitleHover = 0; changed = true
+    elif p.y >= 0 and p.y < TITLE_H:
       let h = titleBtnAt(p.x, p.y)
       if h != gTitleHover:
         gTitleHover = h; changed = true
@@ -2548,31 +3113,78 @@ proc wndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.} =
         armMouseLeave(hwnd)
     return 0
   of WM_MOUSELEAVE:
+    # Panel daftar tetap terbuka (seperti dropdown asli); hanya sorotan item
+    # yang dilepas bersama sorotan tombol.
     if gTitleHover != 0 or gUiHover != 0 or
-       gTitlePressed != 0 or gUiPressed != 0:
+       gTitlePressed != 0 or gUiPressed != 0 or gDropHover >= 0:
       gTitleHover = 0; gUiHover = 0
+      gTitlePressed = 0; gUiPressed = 0
+      gDropHover = -1
+      discard invalidateRect(hwnd, nil, 0)
+    return 0
+  of WM_CAPTURECHANGED:
+    # Capture stolen by another window (alt-tab, a dialog, ...): the mouse-up
+    # for the press is lost, so clear the pressed state before it sticks.
+    # gDropPressed is deliberately left alone: SetCapture on a window that
+    # already has capture can still emit WM_CAPTURECHANGED (seen with the
+    # dropdown item press), and the item must survive until its mouse-up.
+    if gTitlePressed != 0 or gUiPressed != 0:
       gTitlePressed = 0; gUiPressed = 0
       discard invalidateRect(hwnd, nil, 0)
     return 0
   of WM_LBUTTONDOWN:
     let p = mouseClient(lp)
+    if gDropId != 0:
+      let di = dropItemAt(p.x, p.y)
+      if di >= 0:
+        gDropPressed = di
+        discard invalidateRect(hwnd, nil, 0)
+        discard setCapture(hwnd)
+        return 0
+      if onSettingsRow(gDropId, p.x, p.y):
+        closeDropdown()   # klik baris pemilik: tutup (toggle)
+        discard invalidateRect(hwnd, nil, 0)
+        return 0
+      closeDropdown()
+      discard invalidateRect(hwnd, nil, 0)
+      # jatuh ke penanganan normal: klik di luar panel langsung bekerja
     if p.y >= 0 and p.y < TITLE_H:
       let b = titleBtnAt(p.x, p.y)
       if b != 0:
         gTitlePressed = b
         discard invalidateRect(hwnd, nil, 0)
+        discard setCapture(hwnd)
         return 0
     else:
       let b = uiButtonAt(p.x, p.y)
       if b != 0:
         gUiPressed = b
         discard invalidateRect(hwnd, nil, 0)
+        discard setCapture(hwnd)
         return 0
   of WM_LBUTTONUP:
+    # releaseCapture() below sends WM_CAPTURECHANGED to THIS window
+    # synchronously, and that handler clears the pressed state - so snapshot
+    # it first. A press cancelled earlier by a real capture steal already has
+    # the state cleared, which still reads as "cancelled" here.
+    let pressedTitle = gTitlePressed
+    let pressedUi = gUiPressed
+    let pressedDrop = gDropPressed
+    discard releaseCapture()
     let p = mouseClient(lp)
+    if pressedDrop >= 0:
+      # Lepas di atas daftar: terapkan bila item dan indeksnya sama.
+      gDropPressed = -1
+      let di = dropItemAt(p.x, p.y)
+      if di >= 0 and di == pressedDrop:
+        applyDropdown(di)
+        if gSpeedHwnd != nil:
+          discard invalidateRect(gSpeedHwnd, nil, 0)
+      discard invalidateRect(hwnd, nil, 0)
+      return 0
     if p.y >= 0 and p.y < TITLE_H:
       let b = titleBtnAt(p.x, p.y)
-      if b == gTitlePressed and b != 0:
+      if b == pressedTitle and b != 0:
         gTitlePressed = 0
         discard invalidateRect(hwnd, nil, 0)
         if b == 1:
@@ -2585,7 +3197,7 @@ proc wndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.} =
         return 0
     else:
       let b = uiButtonAt(p.x, p.y)
-      if b == gUiPressed and b != 0:
+      if b == pressedUi and b != 0:
         gUiPressed = 0
         case b
         of UI_RUN:
@@ -2595,12 +3207,16 @@ proc wndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.} =
         of UI_START:
           requestSpeedTest()
         of UI_BACK:
-          if gTestRunning:
+          # BACK hanya membatalkan tes bila BACK itu milik layar tes. BACK
+          # dari settings tidak boleh menyentuh tes yang jalan di latar.
+          if gScreen == scSpeedTest and gTestRunning:
             requestSpeedTest()   # tombol START berubah jadi CANCEL
           switchScreen(hwnd, scDashboard)
-        of UI_SET_AUTORUN, UI_SET_SPEEDPILL, UI_SET_PILL_UNIT,
-           UI_SET_DASH_UNIT, UI_SET_TEST_UNIT:
+        of UI_SET_AUTORUN, UI_SET_SPEEDPILL:
           settingsMenuCommand(hwnd, cuint(b))
+        of UI_SET_PILL_UNIT, UI_SET_DASH_UNIT, UI_SET_TEST_UNIT, UI_SET_ADAPTER:
+          openDropdown(int(b))
+          discard setCapture(hwnd)   # jaga agar klik item tetap sampai ke sini
         else:
           discard
         discard invalidateRect(hwnd, nil, 0)
@@ -2616,10 +3232,18 @@ proc wndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.} =
       enterTray(hwnd)
       return 0
   of WM_SIZE:
+    # Hiding to the tray uses SW_HIDE, which reports no SIZE_MINIMIZED, so a
+    # stray resize while hidden must not clear tray mode (it would remove the
+    # tray icon and leave the app invisible). Only a visibly restored window
+    # leaves tray mode.
     if wp == cuint(SIZE_MINIMIZED):
       enterTray(hwnd)
-    else:
-      exitTray()
+    elif gMinimized:
+      if isWindowVisible(hwnd) != 0:
+        exitTray()
+    elif hwnd != nil and isWindowVisible(hwnd) == 0:
+      # Hidden without tray mode (lost state): reopen it instead of stranding.
+      restoreWindow(hwnd)
     return 0
   of WM_TRAYICON:
     case lp
@@ -2665,19 +3289,40 @@ proc wndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.} =
     let cw = max(1, cr.right - cr.left)
     let ch = max(1, cr.bottom - cr.top)
     let dc = beginPaint(hwnd, addr ps)
+    if dc == nil:
+      discard endPaint(hwnd, addr ps)
+      return 0
     let mem = createCompatibleDC(dc)
-    let bmp = createCompatibleBitmap(dc, cw, ch)
+    let bmp = if mem != nil: createCompatibleBitmap(dc, cw, ch) else: nil
+    if mem == nil or bmp == nil:
+      if bmp != nil: discard deleteObject(bmp)
+      if mem != nil: discard deleteDC(mem)
+      discard endPaint(hwnd, addr ps)
+      return 0
     let oldBmp = selectObject(mem, bmp)
     render(mem)
     discard bitBlt(dc, 0, 0, cw, ch, mem, 0, 0, cuint(SRCCOPY))
     discard selectObject(mem, oldBmp)
     discard deleteObject(bmp)
-    discard deleteObject(mem)
+    discard deleteDC(mem)
     discard endPaint(hwnd, addr ps)
     return 0
   of WM_ERASEBKGND:
     return 1
+  of WM_THEMECHANGED:
+    refreshTaskbarTheme()
+    return 0
+  of WM_SETTINGCHANGE:
+    # Personalization / accent / taskbar colour change. lParam names the
+    # changed area and only "ImmersiveColorSet" touches the pill; the other
+    # areas Windows broadcasts (fonts, policy, tray settings) cost nothing.
+    if lp != 0:
+      let marker = toWide("ImmersiveColorSet")
+      if wideEq(cast[ptr uint16](lp), cast[ptr uint16](addr marker[0])):
+        refreshTaskbarTheme()
+    return 0
   of WM_DESTROY:
+    gStorageNotifyHwnd = nil
     discard killTimer(hwnd, 1)
     removeTrayIcon()
     if gWindowIconOwned and gWindowIcon != nil:
@@ -2689,6 +3334,10 @@ proc wndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.} =
     gTitleIcon = nil
     gTitleIconOwned = false
     destroySpeedPill()
+    freeFonts()
+    if gBgBrush != nil:
+      discard deleteObject(gBgBrush)
+      gBgBrush = nil
     postQuitMessage(0)
     return 0
   else:
@@ -2698,12 +3347,18 @@ proc wndProc(hwnd: pointer, msg: cuint, wp: uint, lp: int): int {.stdcall.} =
 proc notifyExistingInstance*(): bool =
   # Called by a second launch: ask the already-running GUI to restore itself
   # (works even when it is hidden in the tray) instead of opening a new one.
+  # Retry briefly: at startup the first instance may still be registering its
+  # window class, or the shell may be busy, so a single FindWindow can race.
   let clsName = toWide("NetEyeDashboardWnd")
-  let hwnd = findWindowW(cast[ptr uint16](addr clsName[0]), nil)
-  if hwnd == nil: return false
-  discard postMessageW(hwnd, cuint(WM_APP_RESTORE), 0'u, 0)
-  discard setForegroundWindow(hwnd)
-  true
+  for attempt in 0 ..< 3:
+    let hwnd = findWindowW(cast[ptr uint16](addr clsName[0]), nil)
+    if hwnd != nil:
+      discard postMessageW(hwnd, cuint(WM_APP_RESTORE), 0'u, 0)
+      discard setForegroundWindow(hwnd)
+      return true
+    if attempt < 2:
+      sleep(100)
+  false
 
 proc detectNetworkName(): string =
   ## Baca SSID jaringan Wi-Fi yang sedang tersambung lewat WLAN API.
@@ -2731,13 +3386,21 @@ proc detectNetworkName(): string =
     if wlanQueryInterface(h, guid, 7, nil, addr sz, addr data, addr reason) != 0:
       continue
     defer: wlanFreeMemory(data)
-    # WLAN_CONNECTION_ATTRIBUTES: state(4) + mode(4) + WCHAR[256] SSID.
-    var s = ""
-    let p = cast[ptr UncheckedArray[uint16]](cast[uint](data) + cuint(8))
-    for k in 0 ..< 256:
-      if p[k] == 0: break
-      s.add(char(p[k]))
-    if s.len > 0: return s
+    # WLAN_CONNECTION_ATTRIBUTES layout (wlanapi.h, verified against the
+    # 10.0.19041.0 SDK):
+    #   isState(4) + wlanConnectionMode(4) = 8
+    #   strProfileName[WLAN_MAX_NAME_LENGTH=256] WCHAR = 512 bytes @ 8
+    #   wlanAssociationAttributes @ 520:
+    #     dot11Ssid @ 520: uSSIDLength ULONG @ 520, ucSSID[32] UCHAR @ 524
+    # The SSID is a raw byte string (ASCII/UTF-8 in practice), NOT UTF-16;
+    # decoding it as UTF-16 produces mojibake for anything past ASCII.
+    let attr = cast[uint](data)
+    let ssidLen = min(32, max(0, int(cast[ptr uint32](attr + 520)[])))
+    if ssidLen <= 0: continue
+    var raw = newSeq[byte](ssidLen)
+    copyMem(addr raw[0], cast[pointer](attr + 524), ssidLen)
+    let ssid = bytesToUtf8Lossy(raw)
+    if ssid.len > 0: return ssid
   ""
 
 ## Load setting gear PNG icons (extracted to assets/icons on first run).
@@ -2747,7 +3410,13 @@ proc loadSettingIcons() =
   for (name, target) in [
       ("setting_normal.png", addr gSettingIconNormal),
       ("setting_hover.png", addr gSettingIconHover),
-      ("setting_disable.png", addr gSettingIconDisable)]:
+      ("setting_disable.png", addr gSettingIconDisable),
+      ("back_normal.png", addr gBackIconNormal),
+      ("back_hover.png", addr gBackIconHover),
+      ("back_disable.png", addr gBackIconDisable),
+      ("down_normal.png", addr gDownIconNormal),
+      ("down_hover.png", addr gDownIconHover),
+      ("down_press.png", addr gDownIconPress)]:
     let path = iconDir / name
     if not fileExists(path): continue
     let wpath = toWide(path)
@@ -2757,7 +3426,9 @@ proc loadSettingIcons() =
 
 ## Dispose setting gear icons.
 proc freeSettingIcons() =
-  for img in [gSettingIconNormal, gSettingIconHover, gSettingIconDisable]:
+  for img in [gSettingIconNormal, gSettingIconHover, gSettingIconDisable,
+    gBackIconNormal, gBackIconHover, gBackIconDisable,
+    gDownIconNormal, gDownIconHover, gDownIconPress]:
     if img != nil:
       discard gdipDisposeImage(img)
 
@@ -2785,7 +3456,7 @@ proc freeEmbeddedFonts() =
 
 proc runGuiWin32*(e: ptr Engine) =
   gEng = e
-  gStartInTray = e.cfg.startMinimized
+  gStartInTray = e[].snapshotCfg().startMinimized
   discard setProcessDPIAware()
   # One-time GDI+ init for anti-aliased circles. Safe to ignore on old systems.
   var si: GdiplusStartupInput
@@ -2794,22 +3465,13 @@ proc runGuiWin32*(e: ptr Engine) =
   loadSettingIcons()
   loadEmbeddedFonts()
   collectData(e[])
-  # Device name for the status card (falls back to "Unknown" on failure).
-  block:
-    var buf: array[256, uint16]
-    var n = cint(buf.len)
-    if getComputerNameW(cast[ptr uint16](addr buf[0]), addr n) != 0 and n > 0:
-      var s = ""
-      for i in 0 ..< int(n):
-        if buf[i] == 0: break
-        s.add(char(buf[i]))
-      gDeviceName = (if s.len > 0: s else: "Unknown")
-    else:
-      gDeviceName = "Unknown"
   gNetworkName = detectNetworkName()
   let hInst = getModuleHandleW(nil)
   let clsName = toWide("NetEyeDashboardWnd")
   let appTitle = toWide("NetEye - Internet Monitor")
+  # Created before the class so hbrBackground is a real brush; WM_ERASEBKGND
+  # still returns 1 (render() paints every pixel), and WM_DESTROY frees it.
+  gBgBrush = createSolidBrush(C_BG)
   var wc: WndClassEx
   wc.cbSize = cuint(sizeof(WndClassEx))
   wc.style = cuint(CS_HREDRAW or CS_VREDRAW)
@@ -2832,10 +3494,21 @@ proc runGuiWin32*(e: ptr Engine) =
   let hwnd = createWindowExW(exStyle,
     cast[ptr uint16](addr clsName[0]),
     cast[ptr uint16](addr appTitle[0]),
-    style, sx, max(0, sy), outW, outH, nil, nil, hInst, nil)
+    style, sx, sy, outW, outH, nil, nil, hInst, nil)
   if hwnd == nil:
-    e.stopFlag = true
+    e[].setStopFlag()
+    if gBgBrush != nil:
+      discard deleteObject(gBgBrush)
+      gBgBrush = nil
     return
+  # Surface storage failures in the title bar: the badge reads
+  # storageErrorCount() on every paint; this hook forces a repaint promptly
+  # when an error lands on any thread. invalidateRect is thread-safe.
+  gStorageNotifyHwnd = hwnd
+  onStorageError(proc(op, detail: string) {.gcsafe.} =
+    let target = gStorageNotifyHwnd
+    if target != nil:
+      discard invalidateRect(target, nil, 0))
 
   # The native frame no longer clips the corners, so round them ourselves.
   # SetWindowRgn takes ownership of the region - do not delete it here.
@@ -2851,7 +3524,7 @@ proc runGuiWin32*(e: ptr Engine) =
   # Small app icon drawn inside the custom titlebar.
   gTitleIcon = makeTitleIcon()
 
-  let refreshMs = max(200, int(e.cfg.displayRefreshS * 1000.0))
+  let refreshMs = max(200, int(e[].snapshotCfg().displayRefreshS * 1000.0))
   # Single timer. An extra 250 ms watchdog used to fire collectData + taskbar
   # position checks 4x/s; removed because it caused CPU spikes / taskbar hangs.
   discard setTimer(hwnd, 1, cuint(refreshMs), nil)
@@ -2864,14 +3537,17 @@ proc runGuiWin32*(e: ptr Engine) =
     discard updateWindow(hwnd)
   # Fonts/brush are ready now (created in WM_CREATE), so build the pill and
   # start the event-driven Z-order watcher for it.
-  if e.cfg.showSpeedPill:
+  if gShowSpeedPill:
     createSpeedPill(hInst)
   startZorderHook(hwnd)
 
   var msg: MsgStruct
   while getMessageW(addr msg, nil, 0, 0) != 0:
     var gotData = false
-    if msg.message == WM_TIMER:
+    if msg.message == WM_TIMER and (msg.wParam and 0xffff'u) == 1'u:
+      # Only the recurring data-refresh timer (id 1) drives data collection.
+      # One-shot Z-order re-check timers (id 2/3/4) are handled in wndProc and
+      # must not trigger a full collectData here.
       if gMinimized:
         # Tray mode: the pill follows the live traffic counters every tick
         # (~1 s, no DB work); the full dashboard data refresh stays at ~5 s
@@ -2881,7 +3557,6 @@ proc runGuiWin32*(e: ptr Engine) =
         if gTrayTicks >= 10:
           gTrayTicks = 0
           collectData(e[])
-          gotData = true
         gotData = true
       else:
         collectData(e[])
@@ -2891,10 +3566,10 @@ proc runGuiWin32*(e: ptr Engine) =
          gTaskbarHwnd == nil or isWindow(gTaskbarHwnd) == 0:
         # Explorer/taskbar was restarted - re-embed into the new taskbar.
         # (Only when the speed indicator is enabled at all.)
-        if e.cfg.showSpeedPill:
+        if gShowSpeedPill:
           destroySpeedPill()
           createSpeedPill(getModuleHandleW(nil))
-      if gSpeedHwnd != nil and e.cfg.showSpeedPill:
+      if gSpeedHwnd != nil and gShowSpeedPill:
         # Event-driven Z-order care (WinEvent hook does the watching). This
         # per-tick burial check is the safety net the reference design keeps
         # for anything the hooks may miss (e.g. the taskbar dropping back to
@@ -2912,4 +3587,4 @@ proc runGuiWin32*(e: ptr Engine) =
     gdiplusShutdown(gGdiplusToken)
     gGdiplusOk = false
   stopZorderHook()
-  e.stopFlag = true
+  e[].setStopFlag()

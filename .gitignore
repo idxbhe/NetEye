@@ -39,3 +39,9 @@ gear.jpg
 _scan.ps1
 _test_settings2.ps1
 *.lnk
+*.bak
+
+# Icon generator scripts (nt_mkicon*.ps1) and dev-time capture helpers.
+nt_*.ps1
+_s3_*.png
+shot_*.png

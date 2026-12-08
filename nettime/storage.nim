@@ -1,4 +1,4 @@
-﻿# storage.nim - SQLite persistence (port dari Python Storage class).
+# storage.nim - SQLite persistence (port dari Python Storage class).
 import std/times
 import std/locks
 import std/os
@@ -116,6 +116,20 @@ proc stepDone(s: Storage, stmt: PSqlite3Stmt, op: string) =
     dbErr(s.db, op & " step rc=" & $rc &
       (if tries > 0: " (after " & $tries & " busy retries)" else: ""))
 
+proc pruneRetention*(s: Storage): bool =
+  ## Delete rows scheduled for expiry (older than retentionDays). No-op when
+  ## retentionDays <= 0 (unlimited retention) or the DB is unavailable.
+  ## Called once at startup (initStorage) and once per day by the engine
+  ## loop, so a long-running process does not grow the DB without bound.
+  if s.db == nil: return false
+  if s.retentionDays <= 0: return true
+  let cutoff = int64(epochTime()) - s.retentionDays * 86400
+  let ok1 = dbExec(s.db, "DELETE FROM state_events WHERE ts < " & $cutoff)
+  let ok2 = dbExec(s.db, "DELETE FROM speed_samples WHERE ts < " & $cutoff)
+  let ok3 = dbExec(s.db, "DELETE FROM usage_daily WHERE day_ts < " & $cutoff)
+  let ok4 = dbExec(s.db, "DELETE FROM speed_tests WHERE ts < " & $cutoff)
+  result = ok1 and ok2 and ok3 and ok4
+
 proc initStorage*(dbPath: string, retentionDays: int64 = 180): Storage =
   var db: PSqlite3
   let rc = sqlite3_open_v2(cstring(dbPath), addr db,
@@ -152,18 +166,10 @@ proc initStorage*(dbPath: string, retentionDays: int64 = 180): Storage =
     "CREATE INDEX IF NOT EXISTS idx_st_ts ON speed_tests(ts)")
   discard dbExec(db,
     "CREATE INDEX IF NOT EXISTS idx_sp_ts ON speed_samples(ts)")
-  # prune
+  let pruned = Storage(db: db, retentionDays: retentionDays)
   if retentionDays > 0:
-    let cutoff = int64(epochTime()) - retentionDays * 86400
-    discard dbExec(db,
-      "DELETE FROM state_events WHERE ts < " & $cutoff)
-    discard dbExec(db,
-      "DELETE FROM speed_samples WHERE ts < " & $cutoff)
-    discard dbExec(db,
-      "DELETE FROM usage_daily WHERE day_ts < " & $cutoff)
-    discard dbExec(db,
-      "DELETE FROM speed_tests WHERE ts < " & $cutoff)
-  Storage(db: db, retentionDays: retentionDays)
+    discard pruneRetention(pruned)
+  pruned
 
 proc openReadOnly*(dbPath: string): Storage =
   ## Open an existing DB read-only (FULLMUTEX), reporting failure the same
@@ -295,6 +301,38 @@ proc stateTotals*(s: Storage, tsMin: int64 = -1,
     elif st == "offline":
       result.offline = dur
 
+proc stateTotalsMulti*(s: Storage, tsMins: openArray[int64],
+                       tsMax: int64 = -1): seq[tuple[online, offline: float64]] =
+  ## stateTotals() for several lower bounds in a single table scan (shared
+  ## upper bound, -1 = unbounded). MAX(0.0, ...) already clamps rows that lie
+  ## outside a window to zero, so no per-window WHERE is needed and every
+  ## window is served by the same pass. Clipping and the prev_state fallback
+  ## are identical to stateTotals().
+  result = newSeq[tuple[online, offline: float64]](tsMins.len)
+  if tsMins.len == 0: return
+  if s.db == nil: return
+  let sessionState = "COALESCE(NULLIF(prev_state,''),state)"
+  let endExpr = if tsMax >= 0: "MIN(ts," & $tsMax & ")" else: "ts"
+  var sql = "SELECT " & sessionState
+  for tsMin in tsMins:
+    let startExpr = if tsMin >= 0: "MAX(ts-duration_sec," & $tsMin & ")"
+                    else: "ts-duration_sec"
+    sql.add(", SUM(MAX(0.0,(" & endExpr & ")-(" & startExpr & ")))")
+  sql.add(" FROM state_events WHERE duration_sec > 0")
+  if tsMax >= 0: sql.add(" AND ts-duration_sec < " & $tsMax)
+  sql.add(" GROUP BY " & sessionState)
+  var stmt: PSqlite3Stmt
+  if not s.prep(sql, "stateTotalsMulti", addr stmt): return
+  defer: discard sqlite3_finalize(stmt)
+  while sqlite3_step(stmt) == SQLITE_ROW:
+    let st = $cast[cstring](sqlite3_column_text(stmt, 0))
+    if st == "online":
+      for i in 0 ..< tsMins.len:
+        result[i].online = sqlite3_column_double(stmt, (i + 1).cint)
+    elif st == "offline":
+      for i in 0 ..< tsMins.len:
+        result[i].offline = sqlite3_column_double(stmt, (i + 1).cint)
+
 proc setUsageDay*(s: Storage, dayTs: int64, inBytes, outBytes: uint64) =
   ## Upsert the running byte totals for one local day.
   if s.db == nil: return
@@ -376,7 +414,10 @@ proc statePerHour*(s: Storage, dayTs: int64):
         result[hour].offline += dur
 
 proc close*(s: var Storage) =
+  ## Tutup handle DB dan rapikan WAL. Checkpoint TRUNCATE memindahkan seluruh
+  ## frame WAL ke berkas .db lalu mengosongkan -wal, sehingga data sudah utuh
+  ## di satu berkas dan tidak ada -wal/-shm yang tertinggal setelah keluar.
   if s.db != nil:
+    discard dbExec(s.db, "PRAGMA wal_checkpoint(TRUNCATE)")
     discard sqlite3_close_v2(s.db)
     s.db = nil
-

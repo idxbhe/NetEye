@@ -3,6 +3,8 @@
 # Release builds use --passL:-mwindows (see build.bat) so no console window is
 # created. The Win32 entry point comes from stdlib's windows.nim.
 
+import std/os
+
 import nettime/config
 import nettime/engine
 import nettime/gui_win32
@@ -48,7 +50,12 @@ proc main() =
   extractEmbeddedAssets()
 
   let cfg = loadConfig(config.configPath())
-  if cfg.startMinimized:
+  # "--tray" (registered by the autostart toggle) forces tray start for this
+  # launch only; the user's start_minimized preference is untouched.
+  var trayRequested = false
+  for arg in commandLineParams():
+    if arg == "--tray": trayRequested = true
+  if cfg.startMinimized or trayRequested:
     setStartInTray(true)
 
   var engine = initEngine(cfg, dbPath(), statePath())

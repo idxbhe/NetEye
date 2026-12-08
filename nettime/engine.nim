@@ -10,6 +10,7 @@ import speedtest
 import storage
 import traffic
 import daytime
+import resources
 
 type Engine* = object
   cfg*: Config
@@ -50,13 +51,15 @@ type Engine* = object
   lowPower*: bool          # true saat GUI minimize ke tray: hemat CPU/disk
   # internet usage (byte totals, authoritative for the current local day)
   usageDayTs*: int64
+  lastPruneDay: int64    # local day stamp of the last retention sweep
   usageInToday*, usageOutToday*: uint64
 
 proc initEngine*(cfg: Config, dbPath, statePath: string): Engine =
   result.cfg = cfg
   result.store = initStorage(dbPath, cfg.retentionDays)
   result.monitor = initConnectivityMonitor(cfg.hosts, cfg.tcpTimeoutS.int)
-  result.sampler = initTrafficSampler(cfg.adapterName)
+  result.sampler = initTrafficSampler()
+  result.sampler.setSelection(cfg.adapterMode, cfg.adapterName, cfg.adapterLuid)
   result.current = "starting"
   result.sinceTs = epochTime()
   result.consecOk = 0
@@ -80,6 +83,7 @@ proc initEngine*(cfg: Config, dbPath, statePath: string): Engine =
   result.sessionClosed = false
   result.lowPower = false
   result.usageDayTs = localDayStart(epochTime())
+  result.lastPruneDay = 0
   let u0 = result.store.getUsageDay(result.usageDayTs)
   result.usageInToday = u0.inBytes
   result.usageOutToday = u0.outBytes
@@ -112,6 +116,26 @@ proc setShowSpeedPill*(e: var Engine, v: bool): bool =
     e.cfgSaver(e.cfg)
     result = e.cfg.showSpeedPill
 
+proc getSpeedtestEnabled*(e: var Engine): bool =
+  withLock(e.cfgLock):
+    result = e.cfg.speedtestEnabled
+
+proc setSpeedtestEnabled*(e: var Engine, v: bool): bool =
+  ## Saklar fitur speed test. Worker thread selalu hidup (lihat
+  ## startSpeedTestThread); flag ini hanya mengatur UI dan apakah permintaan
+  ## tes dikonsumsi. Mematikan saat ada tes berjalan membatalkannya supaya
+  ## tidak ada tes "tak terlihat" yang jalan di latar.
+  withLock(e.cfgLock):
+    e.cfg.speedtestEnabled = v
+    e.cfgSaver(e.cfg)
+    result = e.cfg.speedtestEnabled
+  if not v:
+    withLock(e.lock):
+      e.testRequest = false
+      e.testStart = false      # buang juga yang mengantre, belum jalan
+      if e.testState.running:
+        e.testState.cancel = true
+
 proc cycleSpeedPillUnit*(e: var Engine): int =
   withLock(e.cfgLock):
     e.cfg.speedPillUnit = (e.cfg.speedPillUnit + 1) mod 3
@@ -129,6 +153,55 @@ proc cycleTestUnit*(e: var Engine): int =
     e.cfg.speedTestUnit = (e.cfg.speedTestUnit + 1) mod 3
     e.cfgSaver(e.cfg)
     result = e.cfg.speedTestUnit
+
+proc setSpeedPillUnit*(e: var Engine, v: int): int =
+  ## Set langsung (bukan siklus) supaya baris settings bisa jadi dropdown:
+  ## opsi yang dipilih user dipakai apa adanya, nilai asing dijepit ke 0..2.
+  withLock(e.cfgLock):
+    e.cfg.speedPillUnit = clamp(v, 0, 2)
+    e.cfgSaver(e.cfg)
+    result = e.cfg.speedPillUnit
+
+proc setDashboardUnit*(e: var Engine, v: int): int =
+  withLock(e.cfgLock):
+    e.cfg.dashboardSpeedUnit = clamp(v, 0, 2)
+    e.cfgSaver(e.cfg)
+    result = e.cfg.dashboardSpeedUnit
+
+proc setTestUnit*(e: var Engine, v: int): int =
+  withLock(e.cfgLock):
+    e.cfg.speedTestUnit = clamp(v, 0, 2)
+    e.cfgSaver(e.cfg)
+    result = e.cfg.speedTestUnit
+
+proc setAdapterSelection*(e: var Engine, mode: int, name: string, luid: uint64) =
+  ## Ganti sumber counter trafik: 0 = auto (default route), 1 = adapter
+  ## tertentu, 2 = jumlahkan semua. Baseline sampler ikut direset.
+  withLock(e.lock):
+    e.sampler.setSelection(mode, name, luid)
+  withLock(e.cfgLock):
+    e.cfg.adapterMode = mode
+    if mode == 1:
+      e.cfg.adapterName = name
+      e.cfg.adapterLuid = luid
+    else:
+      e.cfg.adapterLuid = 0
+    e.cfgSaver(e.cfg)
+
+proc adapterStatus*(e: var Engine): tuple[mode: int, active: string, ok: bool,
+                                           luid: uint64] =
+  ## Adapter yang benar-benar dipakai sekarang + apakah ada jalur sama sekali.
+  withLock(e.lock):
+    result.mode = e.sampler.mode
+    result.active = e.sampler.activeAdapter()
+    result.luid = e.sampler.activeLuid
+    result.ok = e.sampler.activeLuid != 0
+
+proc persistCfg*(e: var Engine) =
+  ## Push the current cfg through the injected saver, for toggles that change
+  ## non-cfg state (e.g. autostart) but must still leave the file consistent.
+  withLock(e.cfgLock):
+    e.cfgSaver(e.cfg)
 
 proc setStopFlag*(e: var Engine) =
   withLock(e.lock):
@@ -183,6 +256,30 @@ proc transitionU(e: var Engine, newState, reason: string) =
   e.current = newState
   e.sinceTs = now
 
+proc applyConnectivityU(e: var Engine, online: bool, lat: float64,
+                        confirmCycles: int) =
+  ## Connectivity hysteresis. Caller must hold e.lock. An online result
+  ## flips us to online immediately; going offline requires confirmCycles`r
+  ## consecutive failures so a single dropped probe cannot flap the state.
+  e.latencyMs = lat
+  if online:
+    e.consecOk.inc
+    e.consecFail = 0
+    if e.current != "online":
+      e.transitionU("online", "terhubung")
+  else:
+    e.consecFail.inc
+    e.consecOk = 0
+    if e.current != "offline" and
+       e.consecFail >= max(1, confirmCycles):
+      e.transitionU("offline", "timeout/mati")
+
+proc applyConnectivity*(e: var Engine, online: bool, lat: float64,
+                        confirmCycles: int) =
+  ## Public wrapper for the hysteresis decision (used by runLoop and tests).
+  withLock(e.lock):
+    e.applyConnectivityU(online, lat, confirmCycles)
+
 proc transition(e: var Engine, newState, reason: string) =
   withLock(e.lock):
     e.transitionU(newState, reason)
@@ -229,24 +326,29 @@ proc flushSamples*(e: var Engine) =
   withLock(e.lock):
     e.flushSamplesU()
 
-proc uptimeTotals*(e: var Engine, tsMin: int64 = -1, tsMax: int64 = -1,
-                   now: float64 = epochTime()): tuple[online, offline: float64] =
-  ## Completed history plus the unpersisted part of the current session.
-  ## Keep the DB query and live-state read atomic with transition publication.
+proc uptimeTotalsMany*(e: var Engine, tsMins: openArray[int64],
+                       now: float64 = epochTime()):
+                       seq[tuple[online, offline: float64]] =
+  ## Completed history plus the unpersisted part of the current session, for
+  ## several lower bounds at once (every window ends at `now`; -1 means
+  ## unbounded, i.e. from session start). One DB scan and one lock hold serve
+  ## all windows - the hot readers (state JSON every loop, the dashboard
+  ## refresh) used to scan state_events once per window. The DB query stays
+  ## atomic with transition publication, so a session cannot be counted twice.
   withLock(e.lock):
-    result = e.store.stateTotals(tsMin, tsMax)
+    result = e.store.stateTotalsMulti(tsMins)
     if e.sessionClosed: return
-    let start = if tsMin >= 0: max(e.sinceTs, tsMin.float64) else: e.sinceTs
-    let finish = if tsMax >= 0: min(now, tsMax.float64) else: now
-    let duration = max(0.0, finish - start)
-    if e.current == "online":
-      result.online += duration
-    elif e.current == "offline":
-      result.offline += duration
+    for i, tsMin in tsMins:
+      let start = if tsMin >= 0: max(e.sinceTs, tsMin.float64) else: e.sinceTs
+      let duration = max(0.0, now - start)
+      if e.current == "online":
+        result[i].online += duration
+      elif e.current == "offline":
+        result[i].offline += duration
 
 proc uptimePerHour*(e: var Engine, dayTs: int64, now: float64 = epochTime()):
     array[24, tuple[online, offline: float64]] =
-  ## Use the same live-session rules as uptimeTotals(), bucketed by hour.
+  ## Use the same live-session rules as uptimeTotalsMany(), bucketed by hour.
   withLock(e.lock):
     result = e.store.statePerHour(dayTs)
     if e.sessionClosed: return
@@ -264,11 +366,13 @@ proc writeStateJson*(e: var Engine) =
   # at most one loop of data lost, independent of the bps-sample flush cadence.
   e.flushUsage()
   let now = epochTime()
-  let allT = e.uptimeTotals(now = now)
   let dayStart = localDayStart(now)
-  let todayT = e.uptimeTotals(dayStart, -1, now)
   let last7 = int64(now) - 7 * 86400
-  let weekT = e.uptimeTotals(last7, -1, now)
+  # Satu scan DB untuk ketiga jendela (all / today / last7), bukan tiga scan.
+  let win = e.uptimeTotalsMany([-1'i64, dayStart, last7], now)
+  let allT = win[0]
+  let todayT = win[1]
+  let weekT = win[2]
   let node = %*{
     "status": e.current,
     "since_ts": e.sinceTs,
@@ -292,7 +396,7 @@ proc writeStateJson*(e: var Engine) =
     "updated": $(fromUnix(int64(now)).local()),
   }
   try:
-    writeFile(e.statePath, node.pretty(1))
+    atomicWriteFile(e.statePath, node.pretty(1))
   except CatchableError:
     discard
 
@@ -322,7 +426,8 @@ proc speedTestWorker(e: ptr Engine) {.thread.} =
       if e[].stopFlag: break
       if e[].testStart:
         e[].testStart = false
-        e[].testState.running = true   # tampil langsung di GUI
+        # running & cancel sudah direset atomik oleh runLoop saat
+        # permintaan dikonsumsi; jangan disentuh lagi di sini.
         doTest = true
     if doTest:
       var ctx = TestContext(state: addr e[].testState, lock: addr e[].lock)
@@ -338,7 +443,9 @@ proc speedTestWorker(e: ptr Engine) {.thread.} =
 
 proc startSpeedTestThread*(e: ptr Engine) =
   ## Dipanggil sekali dari main sebelum engine thread dimulai.
-  if not e[].cfg.speedtestEnabled: return
+  # Worker selalu hidup, juga saat fitur dimatikan: menyalakan
+  # speedtest_enabled dari settings cukup membuka UI-nya, tanpa membuat
+  # thread baru (dan tanpa join yang bisa membekukan thread GUI).
   createThread(e[].testThread, speedTestWorker, e)
   e[].testThreadStarted = true
 
@@ -357,6 +464,13 @@ proc persistSpeedTest(e: var Engine, r: SpeedTestResult) =
 proc runLoop*(e: var Engine) =
   var loopCount = 0
   while not e.isStopped():
+    # Retention sweep, at most once per local day (startup already pruned once
+    # via initStorage). Runs on the engine thread; FULLMUTEX + busy_timeout
+    # keep it from colliding with GUI-thread reads.
+    let pruneDay = localDayStart(epochTime())
+    if e.lastPruneDay != pruneDay:
+      e.lastPruneDay = pruneDay
+      discard e.store.pruneRetention()
     # Ambil hasil tes yang sudah selesai dari worker thread lalu simpan.
     var finished: SpeedTestResult
     var hasResult = false
@@ -371,9 +485,17 @@ proc runLoop*(e: var Engine) =
     # Speed test sepenuhnya di-trigger user. Cek permintaan lebih dulu agar
     # responsnya cepat (maks 100 ms dari klik). Tes dijalankan worker thread,
     # jadi loop ini tetap bebas menyampling trafik (indikator tetap hidup).
+    # Saat fitur dimatikan, permintaan dibiarkan mengantre supaya tidak ada
+    # tes "tak terlihat" yang jalan di latar.
+    let testOn = e.getSpeedtestEnabled()
     withLock(e.lock):
-      if e.testRequest and not e.testState.running:
+      if testOn and e.testRequest and not e.testState.running:
         e.testRequest = false
+        # running/cancel direset ATOMIK di sini, bukan di prolog worker:
+        # tombol langsung menjadi CANCEL dan klik yang datang sebelum worker
+        # sempat memulai tes tidak lagi terhapus oleh reset prolog.
+        e.testState.cancel = false
+        e.testState.running = true
         e.testStart = true
 
     # cfg snapshot once per iteration: the GUI thread mutates cfg under
@@ -383,18 +505,7 @@ proc runLoop*(e: var Engine) =
     # 1. cek konektivitas
     let (online, lat) = e.monitor.checkOnce()
     withLock(e.lock):
-      e.latencyMs = lat
-      if online:
-        e.consecOk.inc
-        e.consecFail = 0
-        if e.current != "online":
-          e.transitionU("online", "terhubung")
-      else:
-        e.consecFail.inc
-        e.consecOk = 0
-        if e.current != "offline" and
-           e.consecFail >= cfg.offlineConfirmCycles:
-          e.transitionU("offline", "timeout/mati")
+      e.applyConnectivityU(online, lat, cfg.offlineConfirmCycles)
 
     # 4. tulis state JSON (jarang saat di tray untuk hemat disk I/O)
     loopCount.inc
@@ -414,20 +525,24 @@ proc runLoop*(e: var Engine) =
     let sleepMs = int(checkS * 1000)
     var sinceSampleMs = 0
     var requestedTest = false
+    var resultReady = false
     for _ in 0 ..< sleepMs div 100:
       if e.isStopped(): break
       withLock(e.lock):
         # Jangan hapus flag di sini: biarkan loop atas yang mengonsumsi dan
         # menjalankan tes. Menghapusnya di sini membuat permintaan hilang.
-        if e.testRequest and not e.testState.running:
+        if testOn and e.testRequest and not e.testState.running:
           requestedTest = true
-      if requestedTest: break
+        # Hasil tes yang sudah selesai juga membangunkan loop, supaya hasilnya
+        # tersimpan segera dan tidak tampil basi sampai siklus berikutnya.
+        resultReady = e.testResultReady
+      if requestedTest or resultReady: break
       sleep(100)
       sinceSampleMs += 100
       if sinceSampleMs >= sampleEveryMs:
         sinceSampleMs = 0
         e.sampleTraffic(cfg)
-    if requestedTest:
+    if requestedTest or resultReady:
       continue
 
 proc stopEngine*(e: var Engine) =
@@ -444,6 +559,18 @@ proc stopEngine*(e: var Engine) =
   if e.engineThreadStarted:
     joinThread(e.engineThread)
     e.engineThreadStarted = false
+  # Persist a test that finished just before shutdown: the monitor loop is
+  # already gone and would never drain the result. Runs before the final
+  # flush while the store is still open.
+  var finished: SpeedTestResult
+  var hasResult = false
+  withLock(e.lock):
+    if e.testResultReady:
+      finished = e.testResult
+      e.testResultReady = false
+      hasResult = true
+  if hasResult:
+    e.persistSpeedTest(finished)
   e.flushSamples()
   e.flushUsage()
   # Publish the final event and closure flag atomically to uptime readers.
@@ -456,3 +583,7 @@ proc stopEngine*(e: var Engine) =
                          now - e.sinceTs, "shutdown")
       e.sessionClosed = true
   e.writeStateJson()
+  # Terakhir, setelah semua penulisan selesai: checkpoint WAL lalu tutup DB.
+  # Tanpa ini -wal/-shm tertinggal dan frame terakhir baru digabung pada
+  # start berikutnya.
+  e.store.close()

@@ -19,12 +19,15 @@ proc checkOnce*(m: ConnectivityMonitor): tuple[online: bool, latencyMs: float64]
       continue
     let host = hostport[0 ..< idx]
     let portStr = hostport[(idx + 1) .. ^1]
-    let port = try: parseInt(portStr) except CatchableError: continue
+    let portNum = try: parseInt(portStr) except CatchableError: continue
+    if portNum < 1 or portNum > 65535:
+      continue
+    let port = Port(portNum)
     let t0 = epochTime()
     var sock: Socket
     try:
       sock = newSocket()
-      sock.connect(host, Port(port), m.timeoutMs)
+      sock.connect(host, port, m.timeoutMs)
       sock.close()
       let lat = (epochTime() - t0) * 1000.0
       return (true, lat)

@@ -88,6 +88,32 @@ build.bat
 
 Sesuaikan path Nim/MinGW di dalamnya jika berbeda.
 
+### DLL pendamping
+
+`NetEye.exe` memuat tiga DLL dari foldernya sendiri (ikut dipasang oleh
+`NetEye.iss`):
+
+- `sqlite3_64.dll` — SQLite (saat ini **3.55.0**, dibangun dari amalgamation
+  resmi dengan `build_sqlite_dll.bat`; THREADSAFE=1 wajib karena app memakai
+  `FULLMUTEX` pada satu koneksi bersama).
+- `libssl-3-x64.dll` / `libcrypto-3-x64.dll` — OpenSSL 3.5.9 (pinned, perbarui
+  berkala; OpenSSL 1.1.1 sudah EOL).
+
+Untuk memperbarui SQLite: unduh `sqlite-amalgamation-<versi>.zip` dari
+<https://sqlite.org/download.html>, cocokkan ukuran + SHA3-256 yang tertera di
+halaman itu, ekstrak, lalu jalankan:
+
+```bat
+build_sqlite_dll.bat C:\path\sqlite-amalgamation-3550000 3.55.0
+```
+
+Setelah itu verifikasi: `PRAGMA integrity_check` masih `ok`, totals di
+`NetEye_state.json` berlanjut (bukan reset), dan setelah keluar tidak ada
+`-wal`/`-shm`. Selama app berjalan, jangan buka koneksi kedua ke `NetEye.db`
+(bug WAL-reset SQLite membutuhkan dua koneksi; versi sekarang sudah dipatch,
+tapi tetap jaga kebiasaan ini). DLL lama disimpan sebagai
+`sqlite3_64-3.31.1.dll.bak` untuk rollback (tidak ikut dipasang).
+
 ## Konfigurasi (`NetEye_config.json`)
 
 Dibuat otomatis saat pertama kali dijalankan. Semua bisa diubah tanpa edit kode:
@@ -112,7 +138,10 @@ Dibuat otomatis saat pertama kali dijalankan. Semua bisa diubah tanpa edit kode:
 }
 ```
 
-> `speedtest_enabled` mengontrol apakah tombol speed test manual tersedia.
+> `speedtest_enabled` mengontrol apakah fitur speed test manual tersedia. Nilai
+> ini punya baris toggle sendiri di layar **Settings** (*Speed test*): saat
+> dimatikan, tombol **RUN TEST** disembunyikan dari dashboard dan tes yang
+> sedang berjalan dibatalkan.
 > `speedtest_download_bytes` / `speedtest_upload_bytes` menentukan volume tes
 > (default 5 MB download + 1 MB upload), dan `speedtest_timeout_s` batas waktu
 > tiap permintaan.
@@ -140,6 +169,7 @@ Dibuat otomatis saat pertama kali dijalankan. Semua bisa diubah tanpa edit kode:
 | `NetEye_state.json` | Status real-time (dibaca app lain) |
 | `start_gui.bat` | Peluncur cepat |
 | `build.bat` | Kompilasi resource ikon (windres) + `NetEye.exe` (dengan `-d:ssl`) |
+| `build_sqlite_dll.bat` | Bangun ulang `sqlite3_64.dll` dari amalgamation resmi (lihat catatan DLL di bagian Build) |
 
 ## Cara kerja singkat
 
