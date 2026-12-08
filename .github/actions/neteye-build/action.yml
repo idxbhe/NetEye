@@ -36,7 +36,7 @@ runs:
           mingw-w64-x86_64-gcc
           mingw-w64-x86_64-make
           mingw-w64-x86_64-nasm
-          mingw-w64-x86_64-perl
+          perl
 
     - name: Build OpenSSL 3 DLLs from source
       shell: msys2 {0}
@@ -61,7 +61,9 @@ runs:
         # threads=shared -> libssl-3-x64.dll + libcrypto-3-x64.dll (OpenSSL 3
         # naming), no zlib, no tests. Install into the workspace tree.
         cd "$SRC"
-        ./Configure mingw64 shared no-zlib no-tests \
+        # OpenSSL's Configure must run under MSYS2's own perl (Unix paths); the
+        # mingw64 perl reports MSWin32 and fails to emit a Makefile.
+        /usr/bin/perl ./Configure mingw64 shared no-zlib no-tests \
             --prefix="$INSTALL" \
             --openssldir="$INSTALL" > /dev/null
         mingw32-make -j"$NUMBER_OF_PROCESSORS" build_sw > build.log 2>&1 \
