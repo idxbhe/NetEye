@@ -114,6 +114,44 @@ Setelah itu verifikasi: `PRAGMA integrity_check` masih `ok`, totals di
 tapi tetap jaga kebiasaan ini). DLL lama disimpan sebagai
 `sqlite3_64-3.31.1.dll.bak` untuk rollback (tidak ikut dipasang).
 
+## Release
+
+Release diterbitkan otomatis lewat GitHub Actions. Cukup **push tag versi**:
+
+```bat
+git tag v1.2.3
+git push origin v1.2.3
+```
+
+Workflow `.github/workflows/release.yml` lalu:
+
+1. Membangun OpenSSL 3 **dari sumber resmi** (`openssl/openssl`, tag
+   `openssl-3.5.9`) memakai MSYS2 MinGW - tidak memakai DLL prebuilt pihak
+   ketiga, karena DLL ini ikut dikirim di dalam installer.
+2. Mengompilasi `NetEye.exe` (`build.bat`, Nim + MinGW).
+3. Mengompilasi installer dengan Inno Setup (`NetEye.iss`) - versi diambil
+   dari tag lewat `/DNetEyeVersion=vX.Y.Z`, jadi nama file (`NetEye-Setup-X.Y.Z.exe`)
+   dan `AppVersion` selalu cocok dengan tag.
+4. Membungkus **portable zip** (`NetEye-Portable-X.Y.Z.zip`) berisi
+   `NetEye.exe`, `NetEye.ico`, `sqlite3_64.dll`, `libssl-3-x64.dll`,
+   `libcrypto-3-x64.dll`, dan `LICENSE.txt`.
+5. Membuat **GitHub Release** dengan kedua aset + catatan rilis.
+
+Aset yang terbit per rilis:
+
+| Aset | Isi |
+| --- | --- |
+| `NetEye-Setup-X.Y.Z.exe` | Installer per-user (tanpa admin), ikut memasang DLL pendamping |
+| `NetEye-Portable-X.Y.Z.zip` | Zip portabel: ekstrak lalu jalankan `NetEye.exe` |
+
+Setup untuk push biasa (`ci.yml`) hanya **mengecek build** (compile + smoke
+test) di setiap push/PR ke `master`, tanpa menerbitkan rilis.
+
+Versi Nim, OpenSSL, dan SQLite yang dipakai CI di-pin lewat input composite
+action `.github/actions/neteye-build/action.yml`. Saat memperbarui DLL
+OpenSSL yang di-pin lokal, naikkan juga input `openssl-version` supaya versi
+lokal dan CI tetap sinkron.
+
 ## Konfigurasi (`NetEye_config.json`)
 
 Dibuat otomatis saat pertama kali dijalankan. Semua bisa diubah tanpa edit kode:

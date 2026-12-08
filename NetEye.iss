@@ -1,8 +1,13 @@
 ; NetEye Inno Setup script
 ; Compile: "C:\Program Files\Inno Setup 7\ISCC.exe" NetEye.iss
 
+; Version is stamped by CI from the pushed tag (/DNetEyeVersion=vX.Y.Z);
+; falls back to a local default when compiled by hand.
+#ifndef NetEyeVersion
+  #define NetEyeVersion "1.0.0"
+#endif
 #define MyAppName "NetEye"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion StringChange(NetEyeVersion, "v", "")
 #define MyAppPublisher "NetEye"
 #define MyAppURL "https://github.com/neteye"
 #define MyAppExeName "NetEye.exe"

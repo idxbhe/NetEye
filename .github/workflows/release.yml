@@ -1,0 +1,112 @@
+# NetEye release - build the installer + portable zip and publish a GitHub
+# Release when a version tag (vX.Y.Z) is pushed.
+#
+#   git tag v1.2.3
+#   git push origin v1.2.3
+#
+# The tag is the single source of truth for the version: NetEye.iss is
+# recompiled with /DNetEyeVersion=<tag>, so AppVersion / the installer file
+# name all match the release.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write   # required to create the release + upload assets
+
+jobs:
+  release:
+    name: Release ${{ github.ref_name }}
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Tag '$tag' is not a valid release tag (expected vX.Y.Z)"
+          }
+          $version = $tag -replace '^v', ''
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Releasing NetEye $version (tag $tag)"
+
+      # Shared toolchain + OpenSSL 3 (from source) + Nim build.
+      - name: Build NetEye
+        uses: ./.github/actions/neteye-build
+
+      - name: Compile installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = "C:\Program Files\Inno Setup 7\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          }
+          if (-not $iscc) { throw "ISCC.exe (Inno Setup) not found" }
+          & $iscc "/DNetEyeVersion=${{ steps.ver.outputs.version }}" NetEye.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem installer
+
+      - name: Stage portable build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'portable\NetEye'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          foreach ($f in 'NetEye.exe','NetEye.ico','sqlite3_64.dll',
+                         'libssl-3-x64.dll','libcrypto-3-x64.dll') {
+            if (-not (Test-Path $f)) { throw "portable: missing $f" }
+            Copy-Item $f -Destination $stage -Force
+          }
+          Copy-Item LICENSE -Destination (Join-Path $stage 'LICENSE.txt') -Force
+          Compress-Archive -Path (Join-Path $env:RUNNER_TEMP 'portable\NetEye') `
+            -DestinationPath "NetEye-Portable-${{ steps.ver.outputs.version }}.zip" -Force
+          Get-ChildItem "NetEye-Portable-${{ steps.ver.outputs.version }}.zip"
+
+      - name: Collect release assets
+        id: assets
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem installer\NetEye-Setup-*.exe | Select-Object -First 1
+          $portable  = Get-ChildItem NetEye-Portable-*.zip | Select-Object -First 1
+          if (-not $installer) { throw "installer not found in installer/" }
+          if (-not $portable)  { throw "portable zip not found" }
+          "installer=$($installer.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "portable=$($portable.FullName)"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INSTALLER: ${{ steps.assets.outputs.installer }}
+          PORTABLE: ${{ steps.assets.outputs.portable }}
+        shell: pwsh
+        run: |
+          $v = '${{ steps.ver.outputs.version }}'
+          $notes = @"
+          ## NetEye $v
+
+          ### Downloads
+          - **NetEye-Setup-$v.exe** - Windows installer (per-user, no admin needed).
+          - **NetEye-Portable-$v.zip** - portable build, unzip and run NetEye.exe.
+
+          ### Requirements
+          Windows 10/11 x64. The installer and portable build both ship the
+          OpenSSL 3 runtime needed by the HTTPS speed test.
+
+          ### Install
+          Run the setup exe, or unzip the portable build anywhere and start
+          NetEye.exe. User data (config, history) lives under
+          %LOCALAPPDATA%\NetEye for both variants.
+          "@
+          $tag = '${{ github.ref_name }}'
+          gh release create $tag $env:INSTALLER $env:PORTABLE `
+            --title "NetEye $v" `
+            --notes $notes

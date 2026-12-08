@@ -1,0 +1,30 @@
+# NetEye CI - build check on every push / PR to master.
+# Release builds live in release.yml (triggered by a version tag).
+#
+# Shared build steps live in .github/workflows/_neteye-build.action.yml so CI
+# and release exercise the exact same OpenSSL + Nim + build.bat pipeline.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  build:
+    name: Build (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/neteye-build
+      - name: Smoke test
+        shell: cmd
+        run: if not exist NetEye.exe (echo NetEye.exe missing & exit /b 1)
+      - name: Upload build artifact (diagnostics)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetEye-dev-build
+          path: NetEye.exe
+          if-no-files-found: error
+          retention-days: 3

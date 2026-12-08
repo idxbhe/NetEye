@@ -1,0 +1,83 @@
+# Composite action: shared build pipeline for NetEye CI + release.
+#
+# Produces, beside the repo root:
+#   NetEye.exe, sqlite3_64.dll, libssl-3-x64.dll, libcrypto-3-x64.dll
+#
+# OpenSSL 3 is built from the official openssl/openssl source at the pinned
+# tag (OPENSSL_VERSION) with MSYS2 MinGW — no third-party prebuilt DLLs are
+# trusted here, since these DLLs ship inside the installer. Bump OPENSSL_VERSION
+# when you refresh the DLLs pinned in the repo.
+name: Build NetEye
+description: Toolchain + OpenSSL 3 (from source) + NetEye.exe
+inputs:
+  openssl-version:
+    description: OpenSSL source tag to build (without the openssl- prefix)
+    required: false
+    default: '3.5.9'
+  nim-version:
+    description: Nim toolchain version
+    required: false
+    default: '2.4.2'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Nim
+      uses: jiro4989/setup-nim-action@v2
+      with:
+        nim-version: ${{ inputs.nim-version }}
+
+    - name: Set up MSYS2 (MinGW for OpenSSL build)
+      uses: msys2/setup-msys2@v2
+      with:
+        update: false
+        msystem: MINGW64
+        install: >-
+          mingw-w64-x86_64-gcc
+          mingw-w64-x86_64-make
+          mingw-w64-x86_64-nasm
+          mingw-w64-x86_64-perl
+
+    - name: Build OpenSSL 3 DLLs from source
+      shell: msys2 {0}
+      env:
+        OPENSSL_VERSION: ${{ inputs.openssl-version }}
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_WORKSPACE"
+        OUT="$GITHUB_WORKSPACE"
+        # Install into a writable dir inside the workspace (never the MSYS root).
+        INSTALL="$(pwd)/openssl-install"
+        VER="${OPENSSL_VERSION}"
+        echo "Building OpenSSL ${VER} ..."
+
+        curl -sSL -o openssl.tar.gz \
+          "https://github.com/openssl/openssl/archive/refs/tags/openssl-${VER}.tar.gz"
+        tar xzf openssl.tar.gz
+        SRC="$(pwd)/openssl-openssl-${VER}"
+        test -d "$SRC" || { echo "OpenSSL source dir not found"; exit 1; }
+
+        export PATH="/mingw64/bin:$PATH"
+        # threads=shared -> libssl-3-x64.dll + libcrypto-3-x64.dll (OpenSSL 3
+        # naming), no zlib, no tests. Install into the workspace tree.
+        cd "$SRC"
+        ./Configure mingw64 shared no-zlib no-tests \
+            --prefix="$INSTALL" \
+            --openssldir="$INSTALL" > /dev/null
+        mingw32-make -j"$NUMBER_OF_PROCESSORS" build_sw > build.log 2>&1 \
+          || { tail -n 80 build.log; exit 1; }
+        mingw32-make install_sw > install.log 2>&1 \
+          || { tail -n 80 install.log; exit 1; }
+
+        # Copy only the two runtime DLLs NetEye needs into the repo root.
+        cp "$INSTALL/bin/libssl-3-x64.dll"    "$OUT/"
+        cp "$INSTALL/bin/libcrypto-3-x64.dll" "$OUT/"
+        test -f "$OUT/libssl-3-x64.dll"    || { echo "libssl-3-x64.dll missing";    exit 1; }
+        test -f "$OUT/libcrypto-3-x64.dll" || { echo "libcrypto-3-x64.dll missing"; exit 1; }
+        ls -la "$OUT"/lib*3-x64.dll
+
+    - name: Build NetEye.exe
+      shell: cmd
+      env:
+        NETEYE_NO_PAUSE: '1'
+      run: build.bat

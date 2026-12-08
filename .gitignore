@@ -22,6 +22,8 @@ NetEye_window.pos
 # ---- Installer output ---------------------------------------------------
 installer/
 
+# ---- Local scratch / ad-hoc build checks -----------------------------------
+tmp/
 # ---- Local-only folders -------------------------------------------------
 # backup/  : ad-hoc local copies
 # reff_repos/ : third-party reference repos cloned locally (see README)
